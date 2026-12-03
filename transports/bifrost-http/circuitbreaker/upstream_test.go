@@ -51,18 +51,6 @@ func closeHandler(hits *atomic.Int32) http.HandlerFunc {
 	}
 }
 
-func hangHandler(hits *atomic.Int32, d time.Duration) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-r.Context().Done():
-		}
-	}
-}
-
 type memAccount struct {
 	mu      sync.Mutex
 	configs map[schemas.ModelProvider]*schemas.ProviderConfig
@@ -296,13 +284,22 @@ func TestClientErrorStillReachesUpstream(t *testing.T) {
 	}
 }
 
-func TestHangingUpstreamShedsLaterRequests(t *testing.T) {
-	var primaryHits, fallbackHits atomic.Int32
-	primary := listen(t, hangHandler(&primaryHits, 4*time.Second))
+func TestUnaryHangDoesNotShed(t *testing.T) {
+	arrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var primaryHits atomic.Int32
+	primary := listen(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, chatOK, "from-primary")
+	}))
+	var fallbackHits atomic.Int32
 	fallback := listen(t, okHandler(&fallbackHits, "from-fallback"))
 	acc := &memAccount{
 		configs: map[schemas.ModelProvider]*schemas.ProviderConfig{
-			schemas.OpenAI: providerConfig(primary.URL, 3),
+			schemas.OpenAI: providerConfig(primary.URL, 30),
 			schemas.Groq:   providerConfig(fallback.URL, 5),
 		},
 		keys: map[schemas.ModelProvider][]schemas.Key{
@@ -311,44 +308,71 @@ func TestHangingUpstreamShedsLaterRequests(t *testing.T) {
 		},
 	}
 	g := startGateway(t, acc, &Config{
-		FailureThreshold:     ptr(5),
+		FailureThreshold:     ptr(50),
 		CooldownSeconds:      ptr(30),
 		SlowThresholdSeconds: ptr(1),
 		MaxInFlight:          ptr(0),
 	})
 	fb := schemas.Fallback{Provider: schemas.Groq, Model: "fallback-model"}
-	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		defer close(done)
+		defer wg.Done()
 		_, _ = g.call(schemas.OpenAI, "primary-model", fb, "")
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for primaryHits.Load() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if primaryHits.Load() < 1 {
-		t.Fatal("hanging request never reached the primary")
-	}
-	time.Sleep(1100 * time.Millisecond)
-	for i := 0; i < 5; i++ {
-		resp, err := g.call(schemas.OpenAI, "primary-model", fb, "")
-		if got := outcome(resp, err); got != "from-fallback" {
-			t.Fatalf("later request %d = %s", i, got)
+	waitHit := func() {
+		t.Helper()
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("primary was not reached")
 		}
 	}
-	if got := primaryHits.Load(); got != 1 {
-		t.Fatalf("primary hits while a call was already slow = %d, want 1", got)
+	waitHit()
+	// Past the slow threshold. A unary call has no first byte to wait for,
+	// so the next call still goes to the primary.
+	time.Sleep(1100 * time.Millisecond)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = g.call(schemas.OpenAI, "primary-model", fb, "")
+	}()
+	waitHit()
+	if got := primaryHits.Load(); got != 2 {
+		t.Fatalf("primary hits after a long unary = %d, want 2", got)
 	}
-	<-done
+	if got := fallbackHits.Load(); got != 0 {
+		t.Fatalf("fallback hits = %d, want the long unary not to shed", got)
+	}
+	close(release)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("calls did not finish after release")
+	}
 }
 
 func TestBurstIsCapped(t *testing.T) {
-	var primaryHits, fallbackHits atomic.Int32
-	primary := listen(t, hangHandler(&primaryHits, 3*time.Second))
+	arrived := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var primaryHits atomic.Int32
+	primary := listen(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		arrived <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, chatOK, "from-primary")
+	}))
+	var fallbackHits atomic.Int32
 	fallback := listen(t, okHandler(&fallbackHits, "from-fallback"))
 	acc := &memAccount{
 		configs: map[schemas.ModelProvider]*schemas.ProviderConfig{
-			schemas.OpenAI: providerConfig(primary.URL, 3),
+			schemas.OpenAI: providerConfig(primary.URL, 30),
 			schemas.Groq:   providerConfig(fallback.URL, 5),
 		},
 		keys: map[schemas.ModelProvider][]schemas.Key{
@@ -362,23 +386,38 @@ func TestBurstIsCapped(t *testing.T) {
 		MaxInFlight:          ptr(2),
 	})
 	fb := schemas.Fallback{Provider: schemas.Groq, Model: "fallback-model"}
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
+	const burst = 10
+	results := make(chan string, burst+1)
+	for i := 0; i < burst; i++ {
 		go func() {
-			defer wg.Done()
-			_, _ = g.call(schemas.OpenAI, "primary-model", fb, "")
+			resp, err := g.call(schemas.OpenAI, "primary-model", fb, "")
+			results <- outcome(resp, err)
 		}()
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for primaryHits.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("primary hits before the cap filled = %d, want 2", primaryHits.Load())
+		}
 	}
-	if got := primaryHits.Load(); got != 2 {
-		t.Fatalf("burst primary hits = %d, want 2", got)
+	// The two admitted calls stay blocked. The other eight must come back
+	// from the fallback, not as the primary's synthetic 503.
+	for i := 0; i < burst-2; i++ {
+		select {
+		case got := <-results:
+			if got != "from-fallback" {
+				t.Fatalf("shed request = %s, want from-fallback", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d fallbacks finished, primary hits %d", i, primaryHits.Load())
+		}
 	}
-	// Slots are still held by the hanging calls. A request that arrives now
-	// must be served by the fallback.
+	select {
+	case <-arrived:
+		t.Fatal("a third request reached the primary while the cap was full")
+	default:
+	}
 	resp, err := g.call(schemas.OpenAI, "primary-model", fb, "")
 	if got := outcome(resp, err); got != "from-fallback" {
 		t.Fatalf("request while the burst is in flight = %s", got)
@@ -386,7 +425,14 @@ func TestBurstIsCapped(t *testing.T) {
 	if got := primaryHits.Load(); got != 2 {
 		t.Fatalf("primary hits while capped = %d, want 2", got)
 	}
-	wg.Wait()
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-results:
+		case <-time.After(5 * time.Second):
+			t.Fatal("admitted calls did not finish after release")
+		}
+	}
 }
 
 func TestHalfOpenProbeRecovers(t *testing.T) {

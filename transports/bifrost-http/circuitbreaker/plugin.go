@@ -60,10 +60,14 @@ type snap struct {
 }
 
 // flight is one admitted attempt that has not settled.
+// epoch is the circuit epoch at admission. A counted failure increments the
+// epoch, so a flight from before that failure has a smaller epoch.
 type flight struct {
-	id      string
-	start   time.Time
-	sawByte bool
+	id        string
+	start     time.Time
+	sawByte   bool
+	streaming bool
+	epoch     uint64
 }
 
 // circuit is the state of one provider, one provider+model, or one key.
@@ -72,6 +76,8 @@ type circuit struct {
 	fails      int
 	openUntil  time.Time
 	changedAt  time.Time // when the last counted failure was recorded
+	epoch      uint64    // incremented on each counted failure
+	epochBy    string    // admission that last incremented epoch
 	probing    bool
 	probeStart time.Time
 	last       snap
@@ -85,6 +91,9 @@ type admission struct {
 	model         string
 	providerProbe bool
 	modelProbe    bool
+	modelEpoch    uint64
+	provEpoch     uint64
+	streaming     bool
 }
 
 type (
@@ -158,8 +167,10 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		return req, nil, nil
 	}
 	pinned := p.pinnedKeyID(ctx, provider)
+	idx, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int)
+	streaming := bifrost.IsStreamRequestType(req.RequestType)
 
-	skip, block, adm := p.admit(provider, model, p.nextFlight(), pinned)
+	skip, block, adm := p.admit(provider, model, p.nextFlight(), pinned, streaming, idx <= 0)
 	if block != nil {
 		ctx.SetValue(replayKey{}, true)
 		ctx.ClearValue(schemas.BifrostContextKeyCircuitSkipKeyIDs)
@@ -246,12 +257,12 @@ func (p *Plugin) pinnedKeyID(ctx *schemas.BifrostContext, provider schemas.Model
 // admit decides whether this attempt may call the upstream. skip is the set of
 // key IDs key selection should pass over. block is set when the attempt itself
 // must not run; its error is the last upstream error for that circuit.
-func (p *Plugin) admit(provider schemas.ModelProvider, model, id, pinned string) (map[string]struct{}, *schemas.BifrostError, admission) {
+func (p *Plugin) admit(provider schemas.ModelProvider, model, id, pinned string, streaming, primary bool) (map[string]struct{}, *schemas.BifrostError, admission) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	p.sweep(now)
-	adm := admission{id: id, at: now, provider: provider, model: model}
+	adm := admission{id: id, at: now, provider: provider, model: model, streaming: streaming}
 
 	provID := circuitID{scope: scopeProvider, provider: provider}
 	prov := p.circuits[provID]
@@ -276,7 +287,7 @@ func (p *Plugin) admit(provider schemas.ModelProvider, model, id, pinned string)
 			return nil, blockError(mod, provider, model), admission{}
 		}
 		adm.modelProbe = true
-	} else if mod.atCap(now, p.cfg) {
+	} else if mod.atCap(now, p.cfg, primary) {
 		return nil, blockError(mod, provider, model), admission{}
 	}
 
@@ -305,7 +316,11 @@ func (p *Plugin) admit(provider schemas.ModelProvider, model, id, pinned string)
 	if mod == nil {
 		mod = p.add(modID)
 	}
-	mod.pending = append(mod.pending, flight{id: id, start: now})
+	adm.modelEpoch = mod.epoch
+	if prov != nil {
+		adm.provEpoch = prov.epoch
+	}
+	mod.pending = append(mod.pending, flight{id: id, start: now, streaming: streaming, epoch: mod.epoch})
 	if adm.modelProbe {
 		p.log.Info("[circuitbreaker] probe %s", modID)
 	}
@@ -388,8 +403,12 @@ func (p *Plugin) settle(ctx *schemas.BifrostContext, adm admission, err *schemas
 	}
 
 	if err == nil {
+		// Snapshot before the trail: a failure recorded from this same
+		// successful request must not leave the model degraded afterwards.
+		modOpen := p.circuits[modID].hardOpen(now)
+		provOpen := p.circuits[circuitID{scope: scopeProvider, provider: adm.provider}].hardOpen(now)
 		p.recordTrail(ctx, adm, now)
-		p.noteSuccess(adm, selectedKeyID(ctx))
+		p.noteSuccess(adm, selectedKeyID(ctx), !modOpen, !provOpen)
 		return
 	}
 	cancelled := bifrost.ClassifyFailure(err) == schemas.FailureClassCancelled
@@ -404,12 +423,12 @@ func (p *Plugin) settle(ctx *schemas.BifrostContext, adm admission, err *schemas
 			}
 			probe := adm.providerProbe && i == len(trail)-1
 			modelProbe := adm.modelProbe && i == len(trail)-1
-			p.observe(adm.provider, adm.model, trail[i].KeyID, e, probe, modelProbe, sawByte, now)
+			p.observe(adm, trail[i].KeyID, e, probe, modelProbe, sawByte, now)
 		}
 		p.dropIdle(adm.provider, adm.model)
 		return
 	}
-	p.observe(adm.provider, adm.model, selectedKeyID(ctx), err, adm.providerProbe, adm.modelProbe, sawByte, now)
+	p.observe(adm, selectedKeyID(ctx), err, adm.providerProbe, adm.modelProbe, sawByte, now)
 	p.dropIdle(adm.provider, adm.model)
 }
 
@@ -421,25 +440,30 @@ func (p *Plugin) recordTrail(ctx *schemas.BifrostContext, adm admission, now tim
 		if trail[i].FailureClass == "" {
 			continue
 		}
-		p.observe(adm.provider, adm.model, trail[i].KeyID, errFromRecord(&trail[i]), false, false, false, now)
+		p.observe(adm, trail[i].KeyID, errFromRecord(&trail[i]), false, false, false, now)
 	}
 }
 
-func (p *Plugin) noteSuccess(adm admission, keyID string) {
-	p.finish(circuitID{scope: scopeProvider, provider: adm.provider}, adm.at)
-	p.finish(circuitID{scope: scopeModel, provider: adm.provider, model: adm.model}, adm.at)
+func (p *Plugin) noteSuccess(adm admission, keyID string, forceModel, forceProvider bool) {
+	p.finish(circuitID{scope: scopeProvider, provider: adm.provider}, adm, forceProvider)
+	p.finish(circuitID{scope: scopeModel, provider: adm.provider, model: adm.model}, adm, forceModel)
 	if keyID != "" {
-		p.finish(circuitID{scope: scopeKey, provider: adm.provider, model: adm.model, keyID: keyID}, adm.at)
+		p.finish(circuitID{scope: scopeKey, provider: adm.provider, model: adm.model, keyID: keyID}, adm, false)
 	}
 	p.dropIdle(adm.provider, adm.model)
 }
 
-// finish clears a circuit whose last failure is not newer than this attempt.
-// A success that was admitted before a later failure opened the circuit leaves
-// that newer state in place.
-func (p *Plugin) finish(id circuitID, admittedAt time.Time) {
+// finish applies a success. A circuit that is already open stays open when
+// this attempt was admitted before that open, unless force is set because the
+// open was recorded from this same successful request's attempt trail.
+// A circuit that is only degraded (a failure, not yet open) is cleared by a
+// success that was already in flight when that failure was recorded.
+func (p *Plugin) finish(id circuitID, adm admission, force bool) {
 	c := p.circuits[id]
-	if c == nil || c.changedAt.After(admittedAt) {
+	if c == nil {
+		return
+	}
+	if !c.openUntil.IsZero() && !force && c.changedAt.After(adm.at) {
 		return
 	}
 	if c.fails > 0 || !c.openUntil.IsZero() {
@@ -451,15 +475,24 @@ func (p *Plugin) finish(id circuitID, admittedAt time.Time) {
 	}
 }
 
-func (p *Plugin) observe(provider schemas.ModelProvider, model, keyID string, err *schemas.BifrostError, providerProbe, modelProbe, sawByte bool, now time.Time) {
+func (p *Plugin) observe(adm admission, keyID string, err *schemas.BifrostError, providerProbe, modelProbe, sawByte bool, now time.Time) {
 	if err == nil {
 		return
 	}
+	provider, model := adm.provider, adm.model
 	class := bifrost.ClassifyFailure(err)
 	if class == schemas.FailureClassCancelled {
 		p.releaseProbe(provider, providerProbe)
 		return
 	}
+	// A result from a request admitted before a newer failure must not stack
+	// another failure or clear a circuit that failure already opened.
+	modID := circuitID{scope: scopeModel, provider: provider, model: model}
+	provID := circuitID{scope: scopeProvider, provider: provider}
+	// epochBy keeps a trail of failures from this same attempt countable: only
+	// a later admission is stale relative to a failure it did not record.
+	modelStale := stale(p.circuits[modID], adm.modelEpoch, adm.id)
+	provStale := stale(p.circuits[provID], adm.provEpoch, adm.id)
 	conn := isConnection(err)
 	// A stream that already produced a byte and then lost the connection is
 	// not the host being unreachable. Bedrock reports that drop with the same
@@ -474,17 +507,19 @@ func (p *Plugin) observe(provider schemas.ModelProvider, model, keyID string, er
 		status = *err.StatusCode
 	}
 
-	provID := circuitID{scope: scopeProvider, provider: provider}
 	switch {
+	case provStale:
+		// Newer failure already moved the provider circuit.
 	case conn || (providerProbe && timeout):
 		c := p.must(provID)
 		// providerProbe forces the circuit back open: a half-open probe that
 		// cannot reach the host must not wait out the threshold again.
+		c.epochBy = adm.id
 		if c.fail(now, p.cfg, providerProbe, s) {
 			p.log.Info("[circuitbreaker] open %s after %d connection failures until %s", provID, c.fails, c.openUntil.Format(time.RFC3339))
 		}
 	case reachedHost(err):
-		if c := p.circuits[provID]; c != nil && (c.fails > 0 || !c.openUntil.IsZero() || c.probing) {
+		if c := p.circuits[provID]; c != nil && !c.changedAt.After(adm.at) && (c.fails > 0 || !c.openUntil.IsZero() || c.probing) {
 			if c.fails > 0 || !c.openUntil.IsZero() {
 				p.log.Info("[circuitbreaker] closed %s", provID)
 			}
@@ -496,12 +531,13 @@ func (p *Plugin) observe(provider schemas.ModelProvider, model, keyID string, er
 	}
 
 	switch {
-	case conn || class == schemas.FailureClassCancelled:
+	case modelStale || conn || class == schemas.FailureClassCancelled:
 		return
 	case timeout || class == schemas.FailureClassTransient || (class == schemas.FailureClassRateLimit && status >= 500):
 		// A 5xx whose body mentions a rate limit is still the model endpoint
 		// failing. Only an HTTP 429 is scoped to the key.
 		c := p.must(circuitID{scope: scopeModel, provider: provider, model: model})
+		c.epochBy = adm.id
 		if c.fail(now, p.cfg, modelProbe, s) {
 			why := "upstream"
 			if timeout {
@@ -516,6 +552,10 @@ func (p *Plugin) observe(provider schemas.ModelProvider, model, keyID string, er
 			p.log.Info("[circuitbreaker] open %s after %d rate-limit failures until %s", id, c.fails, c.openUntil.Format(time.RFC3339))
 		}
 	}
+}
+
+func stale(c *circuit, admittedEpoch uint64, admID string) bool {
+	return c != nil && c.epoch > admittedEpoch && c.epochBy != admID
 }
 
 func (p *Plugin) releaseProbe(provider schemas.ModelProvider, providerProbe bool) {
@@ -612,17 +652,33 @@ func (c *circuit) young(now time.Time, window time.Duration) int {
 	return n
 }
 
-func (c *circuit) atCap(now time.Time, cfg settings) bool {
+func (c *circuit) atCap(now time.Time, cfg settings, primary bool) bool {
 	if c == nil {
 		return false
 	}
-	if cfg.maxInFlight > 0 && len(c.pending) >= cfg.maxInFlight {
+	// max_inflight is a bulkhead on the primary only. A fallback has to be
+	// able to take the requests the primary shed, or the client would see the
+	// synthetic 503 from the primary.
+	if primary && cfg.maxInFlight > 0 && len(c.pending) >= cfg.maxInFlight {
 		return true
 	}
 	if !c.degraded(now, cfg) {
 		return false
 	}
-	return len(c.pending) >= cfg.maxProbes
+	return c.admittedAfterDegradation() >= cfg.maxProbes
+}
+
+// admittedAfterDegradation counts flights admitted at the current epoch.
+// Flights already in flight when the failure was recorded have an older epoch
+// and do not fill the probe cap.
+func (c *circuit) admittedAfterDegradation() int {
+	n := 0
+	for _, f := range c.pending {
+		if f.epoch >= c.epoch {
+			n++
+		}
+	}
+	return n
 }
 
 func (c *circuit) degraded(now time.Time, cfg settings) bool {
@@ -632,8 +688,11 @@ func (c *circuit) degraded(now time.Time, cfg settings) bool {
 	if cfg.slow <= 0 {
 		return false
 	}
+	// Only a stream that has not produced its first byte can be slow. A
+	// non-streaming call has no first-byte signal; its total duration is not
+	// a hang.
 	for _, f := range c.pending {
-		if !f.sawByte && now.Sub(f.start) >= cfg.slow {
+		if f.streaming && !f.sawByte && now.Sub(f.start) >= cfg.slow {
 			return true
 		}
 	}
@@ -664,6 +723,7 @@ func (c *circuit) fail(now time.Time, cfg settings, probe bool, s snap) bool {
 		c.openUntil = now.Add(cfg.cooldown)
 	}
 	c.changedAt = now
+	c.epoch++
 	return !wasOpen && c.hardOpen(now)
 }
 

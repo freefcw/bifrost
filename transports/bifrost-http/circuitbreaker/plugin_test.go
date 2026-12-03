@@ -301,7 +301,7 @@ func TestMaxInFlightCapsABurst(t *testing.T) {
 	}
 }
 
-func TestSlowCallShedsLaterAttempts(t *testing.T) {
+func TestSlowStreamShedsLaterAttempts(t *testing.T) {
 	p := testPlugin(t, &Config{
 		FailureThreshold:     ptr(100),
 		SlowThresholdSeconds: ptr(1),
@@ -310,19 +310,87 @@ func TestSlowCallShedsLaterAttempts(t *testing.T) {
 	start := time.Now()
 	p.now = func() time.Time { return start }
 	req := chat(schemas.OpenAI, "gpt-4o")
+	req.RequestType = schemas.ChatCompletionStreamRequest
 	hang := ctxWith("hang")
 	if _, sc, _ := p.PreLLMHook(hang, req); sc != nil {
 		t.Fatal("first attempt rejected")
 	}
 	start = start.Add(time.Second)
 	if _, sc, _ := p.PreLLMHook(ctxWith("later"), req); sc == nil {
-		t.Fatal("attempt admitted while another call had produced no byte past the slow threshold")
+		t.Fatal("attempt admitted while a stream had produced no first byte past the slow threshold")
 	}
-	// A byte from the in-flight call means the upstream is responding.
+	// A byte from the in-flight stream means the upstream is responding.
 	hang.SetValue(schemas.BifrostContextKeyStreamStartTime, start)
 	_, _, _ = p.PostLLMHook(hang, &schemas.BifrostResponse{}, nil)
 	if _, sc, _ := p.PreLLMHook(ctxWith("after-byte"), req); sc != nil {
-		t.Fatal("shed after the in-flight call had produced a byte")
+		t.Fatal("shed after the in-flight stream had produced a byte")
+	}
+}
+
+func TestUnaryDurationDoesNotShed(t *testing.T) {
+	p := testPlugin(t, &Config{
+		FailureThreshold:     ptr(100),
+		SlowThresholdSeconds: ptr(1),
+		MaxInFlight:          ptr(0),
+		MaxProbes:            ptr(1),
+	}, nil)
+	start := time.Now()
+	p.now = func() time.Time { return start }
+	req := chat(schemas.OpenAI, "gpt-4o")
+	if _, sc, _ := p.PreLLMHook(ctxWith("slow"), req); sc != nil {
+		t.Fatal(sc)
+	}
+	start = start.Add(time.Minute)
+	for i := 0; i < 5; i++ {
+		if _, sc, _ := p.PreLLMHook(ctxWith(string(rune('a'+i))), req); sc != nil {
+			t.Fatalf("unary call %d shed after another unary exceeded the slow threshold: %v", i, sc.Error.Error)
+		}
+	}
+}
+
+func TestPreFailureInFlightDoesNotCapOrStick(t *testing.T) {
+	p := testPlugin(t, &Config{FailureThreshold: ptr(5), CooldownSeconds: ptr(30), SlowThresholdSeconds: ptr(0), MaxProbes: ptr(1)}, nil)
+	start := time.Now()
+	p.now = func() time.Time { return start }
+	req := chat(schemas.OpenAI, "gpt-4o")
+	first := ctxWith("first")
+	second := ctxWith("second")
+	if _, sc, _ := p.PreLLMHook(first, req); sc != nil {
+		t.Fatal(sc)
+	}
+	if _, sc, _ := p.PreLLMHook(second, req); sc != nil {
+		t.Fatal(sc)
+	}
+	start = start.Add(time.Second)
+	// One of the earlier calls fails. The other is still in flight from before.
+	if got := p.round(ctxWith("fail"), req, statusErr(500, "internal error", "server_error")); got != nil {
+		t.Fatal(got)
+	}
+	// The pre-failure flight must not fill the probe cap.
+	if _, sc, _ := p.PreLLMHook(ctxWith("after"), req); sc != nil {
+		t.Fatalf("capped by an in-flight request admitted before the failure: %v", sc.Error.Error)
+	}
+	// And that earlier flight succeeding clears the degradation.
+	_, _, _ = p.PostLLMHook(first, nil, nil)
+	mod := p.circuits[circuitID{scope: scopeModel, provider: schemas.OpenAI, model: "gpt-4o"}]
+	if mod != nil && mod.fails != 0 {
+		t.Fatalf("fails = %d after the pre-failure call succeeded, want 0", mod.fails)
+	}
+}
+
+func TestFallbackIgnoresMaxInFlight(t *testing.T) {
+	p := testPlugin(t, &Config{FailureThreshold: ptr(100), MaxInFlight: ptr(1), SlowThresholdSeconds: ptr(0)}, nil)
+	req := chat(schemas.OpenAI, "gpt-4o")
+	if _, sc, _ := p.PreLLMHook(ctxWith("primary"), req); sc != nil {
+		t.Fatal(sc)
+	}
+	if _, sc, _ := p.PreLLMHook(ctxWith("primary-2"), req); sc == nil {
+		t.Fatal("primary exceeded max_inflight")
+	}
+	fb := ctxWith("fallback")
+	fb.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
+	if _, sc, _ := p.PreLLMHook(fb, req); sc != nil {
+		t.Fatalf("fallback was capped by max_inflight: %v", sc.Error.Error)
 	}
 }
 
@@ -443,6 +511,31 @@ func TestNon429RateLimitStaysOnTheModel(t *testing.T) {
 	}
 	if got := p.round(ctxWith("m3"), chat(schemas.OpenAI, "other"), nil); got != nil {
 		t.Fatalf("other model blocked: %v", got.Error)
+	}
+}
+
+func TestStaleFailureDoesNotStack(t *testing.T) {
+	p := testPlugin(t, &Config{FailureThreshold: ptr(2), CooldownSeconds: ptr(30), SlowThresholdSeconds: ptr(0)}, nil)
+	start := time.Now()
+	p.now = func() time.Time { return start }
+	req := chat(schemas.OpenAI, "gpt-4o")
+	older := ctxWith("older")
+	if _, sc, _ := p.PreLLMHook(older, req); sc != nil {
+		t.Fatal(sc)
+	}
+	start = start.Add(time.Second)
+	if p.round(ctxWith("newer"), req, statusErr(500, "internal error", "server_error")) != nil {
+		t.Fatal("newer failure should be admitted")
+	}
+	// The older attempt was admitted before that failure. Its own 500 must not
+	// push the circuit over the threshold.
+	_, _, _ = p.PostLLMHook(older, nil, statusErr(500, "internal error", "server_error"))
+	mod := p.circuits[circuitID{scope: scopeModel, provider: schemas.OpenAI, model: "gpt-4o"}]
+	if mod == nil || mod.fails != 1 || mod.hardOpen(start) {
+		t.Fatalf("circuit = %+v, want the one newer failure kept and not open", mod)
+	}
+	if _, sc, _ := p.PreLLMHook(ctxWith("after"), req); sc != nil {
+		t.Fatalf("a stale failure opened the circuit: %v", sc.Error.Error)
 	}
 }
 

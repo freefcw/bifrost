@@ -29,14 +29,15 @@ type Config struct {
 	FailureThreshold *int `json:"failure_threshold,omitempty"`
 	// CooldownSeconds is how long a circuit stays open before one probe is allowed.
 	CooldownSeconds *int `json:"cooldown_seconds,omitempty"`
-	// SlowThresholdSeconds treats an attempt that has produced no response byte
-	// for this long as a sign the upstream is hanging. Later attempts are then
-	// held to MaxProbes in flight. 0 disables that signal.
+	// SlowThresholdSeconds is how long a streaming attempt may go without a
+	// first byte before later attempts are held to MaxProbes in flight.
+	// A non-streaming call is never treated as slow because of its total
+	// duration. 0 disables the signal.
 	SlowThresholdSeconds *int `json:"slow_threshold_seconds,omitempty"`
-	// MaxInFlight is a hard cap on attempts in flight to one provider+model,
-	// including while it still looks healthy. 0 means no cap. A simultaneous
-	// burst at the start of an outage is otherwise admitted until a failure
-	// returns or a call crosses SlowThresholdSeconds.
+	// MaxInFlight is a hard cap on attempts in flight to the primary
+	// provider+model, including while it still looks healthy. It does not
+	// apply to fallbacks, so a shed primary can still be served by the next
+	// upstream. 0 means no cap.
 	MaxInFlight *int `json:"max_inflight,omitempty"`
 	// MaxProbes is how many attempts may be in flight once the circuit is
 	// half-open or already degraded (a failure recorded, or a call past the
