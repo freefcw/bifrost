@@ -8414,6 +8414,13 @@
           "minimum": 1,
           "description": "Default request timeout in seconds. For streaming requests this bounds the connection, the request write and the wait for response headers; once headers arrive, stream_idle_timeout_in_seconds governs the body."
         },
+        "connection_cooldown_seconds": {
+          "type": "integer",
+          "minimum": -1,
+          "maximum": 2147483647,
+          "default": 30,
+          "description": "Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
+        },
         "max_retries": {
           "type": "integer",
           "minimum": 0,
@@ -8494,6 +8501,13 @@
           "type": "integer",
           "minimum": 1,
           "description": "Default request timeout in seconds. For streaming requests this bounds the connection, the request write and the wait for response headers; once headers arrive, stream_idle_timeout_in_seconds governs the body."
+        },
+        "connection_cooldown_seconds": {
+          "type": "integer",
+          "minimum": -1,
+          "maximum": 2147483647,
+          "default": 30,
+          "description": "Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
         },
         "max_retries": {
           "type": "integer",

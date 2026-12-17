@@ -95,6 +95,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				),
 				default_request_timeout_in_seconds:
 					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
+				connection_cooldown_seconds: provider.network_config?.connection_cooldown_seconds,
 				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
 				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
 				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
@@ -135,7 +136,11 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 			? toExtraHeadersPayload(data.network_config.extra_headers, storedHeaderNames)
 			: undefined;
 		if (extraHeaders && extraHeaders.missingValues.length > 0) {
-			toast.error(t("providers.extraHeaderValueRequired", { names: extraHeaders.missingValues.join(", ") }));
+			toast.error(
+				t("providers.extraHeaderValueRequired", {
+					names: extraHeaders.missingValues.join(", "),
+				}),
+			);
 			return;
 		}
 		// extra_headers_secret_vars is response-only, so it is not sent back
@@ -148,6 +153,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				extra_headers: extraHeaders?.headers,
 				default_request_timeout_in_seconds:
 					data.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
+				connection_cooldown_seconds: data.network_config?.connection_cooldown_seconds,
 				max_retries: data.network_config?.max_retries ?? 0,
 				retry_backoff_initial: data.network_config?.retry_backoff_initial ?? 500,
 				retry_backoff_max: data.network_config?.retry_backoff_max ?? 10000,
@@ -187,6 +193,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				),
 				default_request_timeout_in_seconds:
 					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
+				connection_cooldown_seconds: provider.network_config?.connection_cooldown_seconds,
 				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
 				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
 				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
@@ -339,6 +346,30 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 							/>
 						</div>
 						<div className="flex w-full flex-row items-start gap-4">
+							<FormField
+								control={form.control}
+								name="network_config.connection_cooldown_seconds"
+								render={({ field }) => (
+									<FormItem className="flex-1">
+										<FormLabel>{t("providers.network.connectionCooldown")}</FormLabel>
+										<FormControl>
+											<Input
+												type="number"
+												min={-1}
+												max={2147483647}
+												step={1}
+												placeholder="30"
+												{...field}
+												value={field.value ?? ""}
+												disabled={!hasUpdateProviderAccess}
+												onChange={(e) => field.onChange(e.target.value === "" ? undefined : e.target.valueAsNumber)}
+											/>
+										</FormControl>
+										<FormDescription>{t("providers.network.connectionCooldownHelp")}</FormDescription>
+										<FormMessage />
+									</FormItem>
+								)}
+							/>
 							<FormField
 								control={form.control}
 								name="network_config.retry_backoff_initial"

@@ -67,6 +67,7 @@ type NetworkConfig struct {
 	BaseURL                        string               `json:"base_url,omitempty"`                       // Base URL for the provider (optional)
 	ExtraHeaders                   map[string]SecretVar `json:"extra_headers,omitempty"`                  // Additional headers to include in requests (optional; values support env.* and vault.* references)
 	DefaultRequestTimeoutInSeconds int                  `json:"default_request_timeout_in_seconds"`       // Default timeout for requests
+	ConnectionCooldownSeconds      int32                `json:"connection_cooldown_seconds,omitempty"`    // 0 uses 30 seconds, -1 disables cooldown
 	MaxRetries                     int                  `json:"max_retries"`                              // Maximum number of retries
 	RetryBackoffInitial            time.Duration        `json:"retry_backoff_initial"`                    // Initial backoff duration (stored as nanoseconds, JSON as milliseconds)
 	RetryBackoffMax                time.Duration        `json:"retry_backoff_max"`                        // Maximum backoff duration (stored as nanoseconds, JSON as milliseconds)
@@ -93,6 +94,7 @@ func (nc *NetworkConfig) UnmarshalJSON(data []byte) error {
 		BaseURL                        string               `json:"base_url,omitempty"`
 		ExtraHeaders                   map[string]SecretVar `json:"extra_headers,omitempty"`
 		DefaultRequestTimeoutInSeconds int                  `json:"default_request_timeout_in_seconds"`
+		ConnectionCooldownSeconds      int32                `json:"connection_cooldown_seconds,omitempty"`
 		MaxRetries                     int                  `json:"max_retries"`
 		RetryBackoffInitial            json.RawMessage      `json:"retry_backoff_initial"` // string ("500ms") or int (milliseconds)
 		RetryBackoffMax                json.RawMessage      `json:"retry_backoff_max"`     // string ("5s") or int (milliseconds)
@@ -116,6 +118,10 @@ func (nc *NetworkConfig) UnmarshalJSON(data []byte) error {
 	nc.BaseURL = alias.BaseURL
 	nc.ExtraHeaders = alias.ExtraHeaders
 	nc.DefaultRequestTimeoutInSeconds = alias.DefaultRequestTimeoutInSeconds
+	if alias.ConnectionCooldownSeconds < -1 {
+		return fmt.Errorf("connection_cooldown_seconds must be -1 or greater")
+	}
+	nc.ConnectionCooldownSeconds = alias.ConnectionCooldownSeconds
 	nc.MaxRetries = alias.MaxRetries
 	nc.InsecureSkipVerify = alias.InsecureSkipVerify
 	nc.CACertPEM = alias.CACertPEM
@@ -203,6 +209,7 @@ func (nc NetworkConfig) MarshalJSON() ([]byte, error) {
 		BaseURL                        string            `json:"base_url,omitempty"`
 		ExtraHeaders                   map[string]string `json:"extra_headers,omitempty"`
 		DefaultRequestTimeoutInSeconds int               `json:"default_request_timeout_in_seconds"`
+		ConnectionCooldownSeconds      int32             `json:"connection_cooldown_seconds,omitempty"`
 		MaxRetries                     int               `json:"max_retries"`
 		RetryBackoffInitial            int64             `json:"retry_backoff_initial"` // milliseconds in JSON
 		RetryBackoffMax                int64             `json:"retry_backoff_max"`     // milliseconds in JSON
@@ -221,6 +228,7 @@ func (nc NetworkConfig) MarshalJSON() ([]byte, error) {
 		BaseURL:                        nc.BaseURL,
 		ExtraHeaders:                   extraHeadersAsStrings(nc.ExtraHeaders),
 		DefaultRequestTimeoutInSeconds: nc.DefaultRequestTimeoutInSeconds,
+		ConnectionCooldownSeconds:      nc.ConnectionCooldownSeconds,
 		MaxRetries:                     nc.MaxRetries,
 		// Convert time.Duration (nanoseconds) to milliseconds
 		RetryBackoffInitial:        int64(nc.RetryBackoffInitial / time.Millisecond),

@@ -157,6 +157,8 @@
 			"timeoutSeconds": "Timeout (Sekunden)",
 			"streamIdleTimeout": "Stream-Idle-Timeout (Sekunden)",
 			"streamIdleHelp": "Maximale Wartezeit auf den nächsten Chunk, bevor ein blockierter Stream geschlossen wird",
+			"connectionCooldown": "Wartezeit bei Verbindungsfehlern (Sekunden)",
+			"connectionCooldownHelp": "Bei Verbindungsfehlern wird der Anbieter so lange übersprungen (0 für 30 Sekunden, -1 zum Deaktivieren).",
 			"maxRetries": "Maximale Wiederholungsversuche",
 			"initialBackoff": "Initialer Backoff (ms)",
 			"maxBackoff": "Maximaler Backoff (ms)",

@@ -26,6 +26,12 @@ NetworkConfig:
     default_request_timeout_in_seconds:
       type: integer
       description: Default timeout for requests
+    connection_cooldown_seconds:
+      type: integer
+      format: int32
+      minimum: -1
+      default: 30
+      description: Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable.
     max_retries:
       type: integer
       description: Maximum number of retries

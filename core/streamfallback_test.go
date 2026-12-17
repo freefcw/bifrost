@@ -2328,3 +2328,123 @@ func countContaining(list []string, sub string) int {
 	}
 	return n
 }
+
+func TestConnectionCooldown(t *testing.T) {
+	var c connectionCooldown
+	now := time.Now()
+	failure := providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, io.EOF)
+	stale, _ := c.admit(now)
+	first, _ := c.admit(now)
+	c.finish(first, now, 0, failure, false)
+	if _, ok := c.admit(now.Add(29 * time.Second)); ok {
+		t.Fatal("admitted during default cooldown")
+	}
+	now = now.Add(30 * time.Second)
+	probes := make(chan *connectionState, 32)
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			if a, ok := c.admit(now); ok {
+				probes <- a
+			}
+		})
+	}
+	wg.Wait()
+	if len(probes) != 1 {
+		t.Fatalf("admitted %d probes", len(probes))
+	}
+	c.finish(<-probes, now, 5, failure, false)
+	if _, ok := c.admit(now.Add(4 * time.Second)); ok {
+		t.Fatal("failed probe did not renew cooldown")
+	}
+	now = now.Add(5 * time.Second)
+	probe, ok := c.admit(now)
+	if !ok || !probe.probing {
+		t.Fatal("missing next probe")
+	}
+	c.finish(probe, now, 5, failure, true)
+	probe, ok = c.admit(now)
+	if !ok || !probe.probing {
+		t.Fatal("cancelled probe did not release slot")
+	}
+	c.finish(probe, now, 5, nil, false)
+	c.finish(stale, now, 5, failure, false)
+	for range 2 {
+		if a, ok := c.admit(now); !ok || (a != nil && a.probing) {
+			t.Fatal("healthy traffic did not resume")
+		}
+	}
+}
+
+func TestConnectionCooldownClassification(t *testing.T) {
+	for _, status := range []int{401, 429, 500, 502, 503} {
+		if connectionFailed(&schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Type: schemas.Ptr("api_error")}}) {
+			t.Fatalf("HTTP %d triggered cooldown", status)
+		}
+	}
+	for _, op := range []string{"dial", "read"} {
+		err := providerUtils.NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, &net.OpError{Op: op, Err: context.DeadlineExceeded})
+		if connectionFailed(err) != (op == "dial") {
+			t.Fatalf("wrong classification for %s timeout", op)
+		}
+	}
+}
+
+func TestConnectionCooldownFallback(t *testing.T) {
+	primary := httptest.NewServer(http.NotFoundHandler())
+	primary.Close()
+	fallback := httptest.NewServer(anthropicMessagesHandler())
+	defer fallback.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 2, 2, primary.URL)
+	account.AddProviderWithBaseURL(schemas.Anthropic, 1, 1, fallback.URL)
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	account.keys[schemas.Anthropic][0].Models = schemas.WhiteList{"*"}
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	client := newStreamTestClient(t, account)
+	request := func() *schemas.BifrostChatRequest {
+		return &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		}
+	}
+	ctx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+	}
+	for _, status := range []int{502, 503} {
+		_, err := client.ChatCompletionRequest(ctx(), request())
+		if err == nil || err.StatusCode == nil || *err.StatusCode != status {
+			t.Fatalf("want %d, got %+v", status, err)
+		}
+	}
+	req := request()
+	req.Fallbacks = []schemas.Fallback{{Provider: schemas.Anthropic, Model: "claude-3-5-haiku-20241022"}}
+	stream, err := client.ChatCompletionStreamRequest(ctx(), req)
+	if err != nil {
+		t.Fatalf("stream fallback: %v", err)
+	}
+	if content, errs := drainChatStream(stream); content != "hello" || len(errs) > 0 {
+		t.Fatalf("fallback content %q errors %v", content, errs)
+	}
+}
+
+func TestConnectionCooldownDisabled(t *testing.T) {
+	primary := httptest.NewServer(http.NotFoundHandler())
+	primary.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, primary.URL)
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	account.configs[schemas.OpenAI].NetworkConfig.ConnectionCooldownSeconds = -1
+	client := newStreamTestClient(t, account)
+	for range 2 {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+			Provider: schemas.OpenAI, Model: "gpt-4o-mini",
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+		})
+		if !connectionFailed(err) {
+			t.Fatalf("expected a fresh connection attempt, got %v", err)
+		}
+	}
+}

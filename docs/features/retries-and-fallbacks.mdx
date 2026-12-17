@@ -15,6 +15,14 @@ Together, they let you build LLM-powered applications that stay up through rate 
 
 ---
 
+## Connection cooldown
+
+When the final attempt fails to connect, Bifrost skips that provider for 30 seconds. Set `network_config.connection_cooldown_seconds` per provider to change the interval. Zero uses the default and `-1` disables cooldown.
+
+During cooldown, requests follow their existing fallback chain. Without a fallback, the first connection failure retains its original error and subsequent requests receive HTTP 503 (`provider_connection_cooldown`). Once the interval expires, one incoming request probes the provider using its usual retry policy. Other requests keep skipping it. Another connection failure starts a fresh interval. An upstream HTTP response restores traffic, even if it reports an API error. There are no background probe requests.
+
+The state is local to each gateway process and shared across the provider’s keys, models and streaming and non-streaming requests. Replacing the provider resets it. Model listing bypasses cooldown. Dial timeouts count as connection failures, while caller cancellation, slow generation, HTTP errors and rate limits do not.
+
 ## Retries
 
 ### How retries work
@@ -221,6 +229,7 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `connection_cooldown_seconds` | integer | `30` | Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable. |
 | `max_retries` | integer | `0` | Number of additional attempts after the first failure |
 | `retry_backoff_initial` | integer (ms) | `500` | Starting backoff duration in milliseconds |
 | `retry_backoff_max` | integer (ms) | `5000` | Maximum backoff cap in milliseconds |

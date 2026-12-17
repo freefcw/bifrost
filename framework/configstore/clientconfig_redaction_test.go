@@ -747,3 +747,18 @@ func TestRedactedKeys_KeepsVertexBatchGCSConfig(t *testing.T) {
 		t.Fatalf("a key without a bucket list must stay without one, got %+v", redacted[1].VertexKeyConfig.BatchGCSConfig)
 	}
 }
+
+func TestProviderConfigConnectionCooldownHash(t *testing.T) {
+	p := ProviderConfig{NetworkConfig: &schemas.NetworkConfig{}}
+	before, err := p.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	p.NetworkConfig.ConnectionCooldownSeconds = 17
+	after, err := p.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	require.NotEqual(t, before, after)
+	data, err := json.Marshal(p.NetworkConfig.Redacted())
+	require.NoError(t, err)
+	var got schemas.NetworkConfig
+	require.NoError(t, json.Unmarshal(data, &got))
+	require.Equal(t, int32(17), got.ConnectionCooldownSeconds)
+}

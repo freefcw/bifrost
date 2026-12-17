@@ -2433,3 +2433,15 @@ func TestDeepCopyChatMessagePreservesAzureContext(t *testing.T) {
 		t.Errorf("the copy shares the original's context bytes")
 	}
 }
+
+func TestNetworkConfigConnectionCooldown(t *testing.T) {
+	for _, seconds := range []int32{-1, 0, 30, 120} {
+		data, err := Marshal(NetworkConfig{ConnectionCooldownSeconds: seconds})
+		require.NoError(t, err)
+		var config NetworkConfig
+		require.NoError(t, Unmarshal(data, &config))
+		require.Equal(t, seconds, config.ConnectionCooldownSeconds)
+	}
+	var config NetworkConfig
+	require.Error(t, Unmarshal([]byte(`{"connection_cooldown_seconds":-2}`), &config))
+}

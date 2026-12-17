@@ -215,6 +215,7 @@ type Bifrost struct {
 //     ProviderQueue, both the struct and pq.queue are eligible for GC.
 //     No explicit close is needed.
 type ProviderQueue struct {
+	cooldown   connectionCooldown
 	queue      chan *ChannelMessage // the actual request queue channel — never closed, see above
 	done       chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
 	closing    uint32               // atomic: 0 = open, 1 = closing
@@ -6743,6 +6744,10 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		pq = reroutedPq
 	}
 
+	if req.RequestType != schemas.ListModelsRequest && pq.cooldown.blocked() {
+		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, cooldownError(ctx, provider))
+	}
+
 	// Use select with done channel to detect shutdown during send
 	select {
 	case pq.queue <- msg:
@@ -7136,6 +7141,10 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 			return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, newBifrostErrorFromMsg("provider is shutting down"))
 		}
 		pq = reroutedPq
+	}
+
+	if req.RequestType != schemas.ListModelsRequest && pq.cooldown.blocked() {
+		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, cooldownError(ctx, provider))
 	}
 
 	// Use select with done channel to detect shutdown during send
@@ -8753,7 +8762,16 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// triggered by CheckFirstStreamChunkForError could run against a
 		// pipeline the previous attempt's provider goroutine has already
 		// returned to the pool via its deferred finalizer.
-		if IsStreamRequestType(req.RequestType) {
+		seconds := config.NetworkConfig.ConnectionCooldownSeconds
+		trackConnection := seconds >= 0 && req.RequestType != schemas.ListModelsRequest
+		var attempt *connectionState
+		allowed := true
+		if trackConnection {
+			attempt, allowed = pq.cooldown.admit(time.Now())
+		}
+		if !allowed {
+			bifrostError = cooldownError(req.Context, provider.GetProviderKey())
+		} else if IsStreamRequestType(req.RequestType) {
 			stream, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
 				// Arm this attempt's TTFT deadline before the provider dials: it
 				// covers the header wait and the first output chunk. The retry loop
@@ -8944,6 +8962,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 					result, bifrostError = fallback, nil
 				}
 			}
+		}
+
+		if trackConnection && allowed {
+			pq.cooldown.finish(attempt, time.Now(), seconds, bifrostError, req.Context.Err() != nil)
 		}
 
 		// For streaming with an error, route release through the LAST attempt's

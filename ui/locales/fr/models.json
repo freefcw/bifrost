@@ -157,6 +157,8 @@
 			"timeoutSeconds": "Délai d’expiration (secondes)",
 			"streamIdleTimeout": "Délai d’inactivité du flux (secondes)",
 			"streamIdleHelp": "Temps d’attente maximal pour le fragment suivant avant de fermer un flux bloqué",
+			"connectionCooldown": "Pause après échec de connexion (secondes)",
+			"connectionCooldownHelp": "En cas d’échec de connexion, ce fournisseur est ignoré pendant ce délai (0 pour 30 secondes, -1 pour désactiver).",
 			"maxRetries": "Nombre maximal de tentatives",
 			"initialBackoff": "Backoff initial (ms)",
 			"maxBackoff": "Backoff maximal (ms)",

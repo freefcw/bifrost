@@ -489,6 +489,7 @@ function expandScenario(sc) {
         // the handler rejects a custom config on a standard provider name.
         const isStandard = step.providerKind === "standard" || !!prov.standardOnly;
         const body = { provider: pseg };
+        if (step.networkConfig) body.network_config = step.networkConfig;
         if (!isStandard) {
           body.custom_provider_config = { base_provider_type: prov.base, is_key_less: false };
         }
@@ -1122,6 +1123,19 @@ const SCENARIOS = [
       { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", allowedModels: ["*"] }), vkProvider({ providerRef: "vtx", allowedModels: ["*"] }), vkProvider({ providerRef: "bdr", allowedModels: ["*"] })] },
       { type: "route", model: "claude-sonnet-4-5", bareModel: true, expectStatus: 200, expectProviderOneOf: ["self", "vtx", "bdr"], label: "bare claude model routes via anthropic, vertex, or bedrock (200)" },
       { type: "assertRoutingTrail", expectSubstrings: ["Load balancing model claude-sonnet-4-5", "Selected provider"], waitSeconds: 2, label: "log detail records cross-provider LB trail" },
+      { type: "cleanup" },
+    ],
+  },
+  {
+    id: "connection-cooldown",
+    title: "An unreachable provider cools down and yields to a fallback",
+    description: "A refused local connection returns 502. The next request gets a cooldown 503, and a request with a healthy fallback succeeds.",
+    steps: [
+      { type: "addProvider", ref: "self", networkConfig: { base_url: "http://127.0.0.1:1", connection_cooldown_seconds: 60, max_retries: 0 }, keys: [key({ id: "klocal", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "b", keys: [key({ id: "kgood", models: [MODEL_B] })] },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 502, label: "first connection fails" },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 503, expectErrorSubstr: "connection cooldown", label: "provider skipped during cooldown" },
+      { type: "route", model: MODEL_B, routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: MODEL_B }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "fallback serves during cooldown" },
       { type: "cleanup" },
     ],
   },

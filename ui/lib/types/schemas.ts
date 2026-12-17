@@ -1152,6 +1152,7 @@ export const networkConfigSchema = z
 			.number()
 			.min(1, msg("validation.timeoutMustBeGreaterThan0Seconds"))
 			.max(3600, msg("validation.timeoutMustBeLessThan3600Seconds")),
+		connection_cooldown_seconds: z.number().int().min(-1).max(2147483647).optional(),
 		max_retries: z.number().min(0, msg("validation.maxRetriesMustBeGreaterThan0")).max(10, msg("validation.maxRetriesMustBeLessThan10")),
 		retry_backoff_initial: z.number().min(100),
 		retry_backoff_max: z.number().min(100),
@@ -1208,6 +1209,7 @@ export const networkFormConfigSchema = z
 			.number(msg("validation.timeoutMustBeANumber"))
 			.min(1, msg("validation.timeoutMustBeGreaterThan0Seconds"))
 			.max(172800, msg("validation.timeoutMustBeLessThan172800SecondsIE48")),
+		connection_cooldown_seconds: z.number().int().min(-1).max(2147483647).optional(),
 		max_retries: z.coerce
 			.number(msg("validation.maxRetriesMustBeANumber"))
 			.min(0, msg("validation.maxRetriesMustBeGreaterThan0"))

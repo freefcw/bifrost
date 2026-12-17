@@ -157,6 +157,8 @@
 			"timeoutSeconds": "Tempo limite (segundos)",
 			"streamIdleTimeout": "Tempo limite de inatividade do stream (segundos)",
 			"streamIdleHelp": "Tempo máximo de espera pelo próximo chunk antes de fechar um stream parado",
+			"connectionCooldown": "Pausa após falha de conexão (segundos)",
+			"connectionCooldownHelp": "Se a conexão falhar, este provedor será ignorado durante o intervalo indicado (0 usa 30 segundos e -1 desativa a pausa).",
 			"maxRetries": "Máximo de novas tentativas",
 			"initialBackoff": "Backoff inicial (ms)",
 			"maxBackoff": "Backoff máximo (ms)",

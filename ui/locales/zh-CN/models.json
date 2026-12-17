@@ -157,6 +157,8 @@
 			"timeoutSeconds": "超时（秒）",
 			"streamIdleTimeout": "流空闲超时（秒）",
 			"streamIdleHelp": "关闭停滞流之前等待下一数据块的最长时间",
+			"connectionCooldown": "连接失败冷却时间（秒）",
+			"connectionCooldownHelp": "连接失败后，在指定时间内跳过此服务商（0 表示默认 30 秒，-1 表示关闭）。",
 			"maxRetries": "最大重试次数",
 			"initialBackoff": "初始退避（毫秒）",
 			"maxBackoff": "最大退避（毫秒）",

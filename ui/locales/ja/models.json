@@ -157,6 +157,8 @@
 			"timeoutSeconds": "タイムアウト（秒）",
 			"streamIdleTimeout": "ストリームアイドルタイムアウト（秒）",
 			"streamIdleHelp": "ストリームが停止している場合に次のチャンクを待つ最大時間",
+			"connectionCooldown": "接続失敗後の待機時間（秒）",
+			"connectionCooldownHelp": "接続失敗後、指定した時間このプロバイダーをスキップします（0 は 30 秒、-1 は無効）。",
 			"maxRetries": "最大再試行回数",
 			"initialBackoff": "初期バックオフ（ms）",
 			"maxBackoff": "最大バックオフ（ミリ秒）",

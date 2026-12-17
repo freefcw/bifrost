@@ -157,6 +157,8 @@
 			"timeoutSeconds": "Timeout (segundos)",
 			"streamIdleTimeout": "Corriente de tiempo de ocio (segundos)",
 			"streamIdleHelp": "Max es hora de esperar a la próxima vuelta antes de cerrar un flujo estancado",
+			"connectionCooldown": "Pausa por fallo de conexión (segundos)",
+			"connectionCooldownHelp": "Si falla la conexión, se omite este proveedor durante ese intervalo (0 equivale a 30 segundos y -1 desactiva la pausa).",
 			"maxRetries": "Reintentos máximos",
 			"initialBackoff": "Retrocedimiento inicial (ms)",
 			"maxBackoff": "Backoff máximo (ms)",

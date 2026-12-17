@@ -157,6 +157,8 @@
 			"timeoutSeconds": "Timeout (seconds)",
 			"streamIdleTimeout": "Stream Idle Timeout (seconds)",
 			"streamIdleHelp": "Max time to wait for next chunk before closing a stalled stream",
+			"connectionCooldown": "Connection cooldown (seconds)",
+			"connectionCooldownHelp": "After a connection failure, skip this provider for the specified interval (0 uses 30 seconds, -1 disables cooldown).",
 			"maxRetries": "Max Retries",
 			"initialBackoff": "Initial Backoff (ms)",
 			"maxBackoff": "Max Backoff (ms)",
