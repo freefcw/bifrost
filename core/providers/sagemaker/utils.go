@@ -52,20 +52,48 @@ func invalidModelIDError(model string) *schemas.BifrostError {
 // resolveRegion picks the region for a request: model-id prefix > alias Region > key Region.
 // SageMaker endpoints are regional resources, so there is no default.
 func resolveRegion(ctx *schemas.BifrostContext, key schemas.Key, id modelID) (string, *schemas.BifrostError) {
-	if id.region != "" {
-		return id.region, nil
+	var alias *schemas.AliasConfig
+	if ra := schemas.GetResolvedAlias(ctx); ra != nil {
+		alias = ra.Config
 	}
-	if ra := schemas.GetResolvedAlias(ctx); ra != nil && ra.Config != nil && ra.Config.Region != nil {
-		if v := ra.Config.Region.GetValue(); v != "" {
-			return v, nil
-		}
-	}
-	if cfg := key.SageMakerKeyConfig; cfg != nil && cfg.Region != nil {
-		if v := cfg.Region.GetValue(); v != "" {
-			return v, nil
-		}
+	if region := modelRegion(key.SageMakerKeyConfig, id, alias); region != "" {
+		return region, nil
 	}
 	return "", providerUtils.NewConfigurationError("sagemaker_key_config.region is required (or prefix the model id with a region)")
+}
+
+func modelRegion(cfg *schemas.SageMakerKeyConfig, id modelID, alias *schemas.AliasConfig) string {
+	if id.region != "" {
+		return id.region
+	}
+	if alias != nil && alias.Region.GetValue() != "" {
+		return alias.Region.GetValue()
+	}
+	if cfg != nil {
+		return cfg.Region.GetValue()
+	}
+	return ""
+}
+
+// RuntimeHostForModel identifies the host before dispatch, using the same
+// model, region and endpoint rules as chatTarget without minting a token.
+func RuntimeHostForModel(cfg *schemas.SageMakerKeyConfig, model string, alias *schemas.AliasConfig) string {
+	if alias != nil {
+		model = alias.ModelID
+	}
+	var id modelID
+	if model != "" {
+		var err *schemas.BifrostError
+		id, err = parseModelID(model)
+		if err != nil {
+			return ""
+		}
+	}
+	region := modelRegion(cfg, id, alias)
+	if region == "" {
+		return ""
+	}
+	return runtimeHost(cfg, region)
 }
 
 // runtimeHost returns the runtime host: the configured override, else the regional public host.

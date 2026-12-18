@@ -2559,3 +2559,130 @@ func TestConnectionCooldownAzureAlias(t *testing.T) {
 		t.Fatal("wrong alias isolation")
 	}
 }
+
+func TestConnectionCooldownUpstreamResponse(t *testing.T) {
+	// A gateway can return the same error we generate locally for its own failed dial.
+	reply := &schemas.BifrostError{StatusCode: schemas.Ptr(502), Error: &schemas.ErrorField{
+		Type: schemas.Ptr(schemas.ProviderConnectionFailed), Message: schemas.ErrProviderNetworkError,
+	}}
+	if connectionFailed(reply) {
+		t.Error("upstream error classified as a local connection failure")
+	}
+	var c connectionCooldown
+	now := time.Now()
+	cfg := &schemas.NetworkConfig{ConnectionCooldownSeconds: 1}
+	c.finish(nil, now, cfg, providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, io.EOF), false, "key")
+	now = now.Add(time.Second)
+	probe, ok := c.admit(now)
+	if !ok || probe == nil || !probe.probing {
+		t.Fatal("expected a recovery probe")
+	}
+	c.finish(probe, now, cfg, reply, false, "key")
+	if s := c.state.Load(); s != nil && (s.failures != 0 || s.probing || !s.until.IsZero()) {
+		t.Fatalf("HTTP response did not clear cooldown: %+v", s)
+	}
+}
+
+func TestConnectionCooldownGatewayModels(t *testing.T) {
+	var hits atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "offline") {
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"error":{"message":"inner connection failed","type":"provider_connection_failed","code":"other"}}`)
+			return
+		}
+		hits.Add(1)
+		fmt.Fprint(w, `{"id":"chatcmpl-1","model":"healthy","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer gateway.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 1, 1, gateway.URL)
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	account.configs[schemas.OpenAI].NetworkConfig.MaxRetries = 0
+	client := newStreamTestClient(t, account)
+	call := func(model string) *schemas.BifrostError {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: model,
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
+		return err
+	}
+	if err := call("offline"); err == nil || err.StatusCode == nil || *err.StatusCode != 502 || err.Error == nil || err.Error.Type == nil || *err.Error.Type != schemas.ProviderConnectionFailed {
+		t.Fatalf("expected the inner gateway error, got %+v", err)
+	}
+	if err := call("healthy"); err != nil || hits.Load() != 1 {
+		t.Fatalf("healthy model unavailable: %+v, hits=%d", err, hits.Load())
+	}
+}
+
+func TestConnectionCooldownSageMaker(t *testing.T) {
+	key := &schemas.Key{SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+		Aliases: schemas.KeyAliases{
+			"eu":       {ModelID: "ep", Region: schemas.NewSecretVar("eu-west-1")},
+			"explicit": {ModelID: "eu-west-1/ep", Region: schemas.NewSecretVar("us-east-1")},
+		}}
+	pool := &endpointPool{}
+	attempt := connectionAttempt{pool: pool, model: "us-east-1/ep", config: &schemas.NetworkConfig{ConnectionCooldownSeconds: 30}}
+	if !attempt.start(key) {
+		t.Fatal("initial request blocked")
+	}
+	attempt.finish(providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, io.EOF), false)
+	for _, model := range []string{"ep", "us-east-1/other"} {
+		if !pool.blocked(key, model) {
+			t.Errorf("%s should share the US cooldown", model)
+		}
+	}
+	for _, model := range []string{"eu-west-1/ep", "eu", "explicit"} {
+		if pool.blocked(key, model) || endpointID("", key, model) != endpointID("", key, "eu-west-1/ep") {
+			t.Errorf("%s should use the independent EU host", model)
+		}
+	}
+	key.SageMakerKeyConfig.Endpoints = &schemas.SageMakerEndpoints{Runtime: schemas.NewSecretVar("runtime.example.com")}
+	if endpointID("", key, "eu") != endpointID("", key, "us-east-1/ep") {
+		t.Error("shared runtime override must share cooldown")
+	}
+}
+
+// Refuse tunnels locally so both attempts exercise the real SageMaker client
+// and expose the host it would dial without contacting AWS.
+func TestConnectionCooldownSageMakerDispatch(t *testing.T) {
+	var mu sync.Mutex
+	var hosts []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.SageMaker, 1, 1, "")
+	cfg := account.configs[schemas.SageMaker]
+	cfg.NetworkConfig.MaxRetries = 0
+	cfg.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)}
+	account.SetKeysForProvider(schemas.SageMaker, []schemas.Key{{
+		ID: "regional", Value: *schemas.NewSecretVar("test-token"), Models: schemas.WhiteList{"*"}, Weight: 1,
+		SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+	}})
+	client := newStreamTestClient(t, account)
+	for _, tc := range []struct {
+		model  string
+		status int
+	}{
+		{"ep", 502}, {"us-east-1/other", 503}, {"eu-west-1/ep", 502},
+	} {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.SageMaker, Model: tc.model,
+			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
+		ctx.Cancel()
+		if err == nil || err.StatusCode == nil || *err.StatusCode != tc.status {
+			t.Fatalf("%s: expected %d, got %+v", tc.model, tc.status, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(hosts, []string{"runtime.sagemaker.us-east-1.amazonaws.com:443", "runtime.sagemaker.eu-west-1.amazonaws.com:443"}) {
+		t.Fatalf("unexpected proxy destinations: %v", hosts)
+	}
+}

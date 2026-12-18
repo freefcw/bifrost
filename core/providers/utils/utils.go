@@ -3595,9 +3595,13 @@ func NewBifrostOperationError(message string, err error) *schemas.BifrostError {
 func NewBifrostTimeoutError(message string, err error) *schemas.BifrostError {
 	statusCode := 504
 	errorType := schemas.RequestTimedOut
+	// A response timeout alone does not establish that the host is unreachable.
+	var op *net.OpError
+	var blocked *DialBlockedError
 	return &schemas.BifrostError{
-		IsBifrostError: true,
-		StatusCode:     &statusCode,
+		LocalConnectionFailure: errors.As(err, &op) && op.Op == "dial" && !errors.As(err, &blocked),
+		IsBifrostError:         true,
+		StatusCode:             &statusCode,
 		Error: &schemas.ErrorField{
 			Message: message,
 			Type:    &errorType,
@@ -3681,11 +3685,22 @@ func NewBifrostUpstreamConnectionError(message string, err error) *schemas.Bifro
 	if errors.As(err, &blocked) {
 		message = blocked.Error()
 	}
+	return upstreamConnectionError(message, err, blocked == nil)
+}
+
+// NewStreamTruncatedError preserves the public connection error for a stream
+// that ended prematurely. The provider had already accepted the connection.
+func NewStreamTruncatedError(message string, err error) *schemas.BifrostError {
+	return upstreamConnectionError(message, err, false)
+}
+
+func upstreamConnectionError(message string, err error, failed bool) *schemas.BifrostError {
 	statusCode := 502
 	errorType := schemas.ProviderConnectionFailed
 	return &schemas.BifrostError{
-		IsBifrostError: false,
-		StatusCode:     &statusCode,
+		LocalConnectionFailure: failed,
+		IsBifrostError:         false,
+		StatusCode:             &statusCode,
 		Error: &schemas.ErrorField{
 			Message: message,
 			Type:    &errorType,
@@ -4891,7 +4906,7 @@ func SendStreamTruncatedError(
 		logger.Warn("Stream ended without a terminal marker; treating as truncated upstream stream")
 	}
 
-	truncatedErr := NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
+	truncatedErr := NewStreamTruncatedError(schemas.ErrProviderStreamTruncated, io.ErrUnexpectedEOF)
 
 	if ShouldCaptureRawRequestOnError(ctx, false) && len(jsonBody) > 0 {
 		truncatedErr.ExtraFields.RawRequest = compactRawJSON(jsonBody)

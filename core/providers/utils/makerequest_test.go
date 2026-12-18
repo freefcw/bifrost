@@ -3,6 +3,7 @@ package utils
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1429,5 +1430,32 @@ func BenchmarkBifrostUserAgentPerRequest(b *testing.B) {
 	for b.Loop() {
 		delete(req.Header, "User-Agent")
 		SetUserAgentHTTP(req)
+	}
+}
+
+func TestLocalConnectionFailureProvenance(t *testing.T) {
+	local := NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, &net.OpError{Op: "dial", Err: io.EOF})
+	if !local.LocalConnectionFailure {
+		t.Fatal("local connection failure missing")
+	}
+	body, err := json.Marshal(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var remote schemas.BifrostError
+	if err := json.Unmarshal(body, &remote); err != nil {
+		t.Fatal(err)
+	}
+	if remote.LocalConnectionFailure || remote.Error == nil || remote.Error.Type == nil || *remote.Error.Type != schemas.ProviderConnectionFailed {
+		t.Fatalf("expected only the public connection error to cross the wire: %s", body)
+	}
+	for _, e := range []*schemas.BifrostError{
+		NewStreamTruncatedError("incomplete response", io.ErrUnexpectedEOF),
+		NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, &DialBlockedError{Reason: DialBlockedPrivate}),
+		NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, &net.OpError{Op: "read", Err: context.DeadlineExceeded}),
+	} {
+		if e.LocalConnectionFailure {
+			t.Fatalf("unexpected connection failure: %v", e)
+		}
 	}
 }

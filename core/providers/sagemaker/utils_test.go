@@ -108,3 +108,34 @@ func BenchmarkOpenAIURL(b *testing.B) {
 		_ = openAIURL("runtime.sagemaker.us-east-1.amazonaws.com", id, "chat/completions")
 	}
 }
+
+func TestRuntimeHostForModelMatchesChatTarget(t *testing.T) {
+	provider := &SageMakerProvider{}
+	key := schemas.Key{Value: *schemas.NewSecretVar("test-token"),
+		SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
+		Aliases: schemas.KeyAliases{
+			"regional": {ModelID: "ep", Region: schemas.NewSecretVar("eu-west-1")},
+			"prefix":   {ModelID: "cn-north-1/ep/ic", Region: schemas.NewSecretVar("eu-west-1")},
+		},
+	}
+	for _, tc := range []struct{ model, host string }{
+		{"ep", "runtime.sagemaker.us-east-1.amazonaws.com"},
+		{"eu-west-1/ep", "runtime.sagemaker.eu-west-1.amazonaws.com"},
+		{"regional", "runtime.sagemaker.eu-west-1.amazonaws.com"},
+		{"prefix", "runtime.sagemaker.cn-north-1.amazonaws.com.cn"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+			defer ctx.Cancel()
+			alias := key.Aliases.ResolveConfig(tc.model)
+			if alias != nil {
+				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: tc.model, Config: alias})
+			}
+			host := RuntimeHostForModel(key.SageMakerKeyConfig, tc.model, alias)
+			require.Equal(t, tc.host, host)
+			target, _, _, err := provider.chatTarget(ctx, key, key.Aliases.Resolve(tc.model))
+			require.Nil(t, err)
+			require.True(t, strings.HasPrefix(target, "https://"+host+"/"), target)
+		})
+	}
+}

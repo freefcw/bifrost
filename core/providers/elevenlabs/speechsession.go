@@ -380,7 +380,7 @@ func (s *speechSession) read(conn *speechConn) {
 	for {
 		messageType, data, err := conn.upstream.ReadMessage()
 		if err != nil {
-			s.failConn(conn, providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderStreamTruncated, err))
+			s.failConn(conn, providerUtils.NewStreamTruncatedError(schemas.ErrProviderStreamTruncated, err))
 			return
 		}
 		if messageType != ws.TextMessage {

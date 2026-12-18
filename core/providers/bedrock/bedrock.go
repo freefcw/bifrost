@@ -342,7 +342,7 @@ func (progress *converseStreamProgress) observe(message eventstream.Message, eve
 // incompleteError reports a stream Bedrock ended before messageStop. It is the
 // provider failing the turn, so it carries no billed usage.
 func (progress *converseStreamProgress) incompleteError() *schemas.BifrostError {
-	return providerUtils.NewBifrostUpstreamConnectionError(
+	return providerUtils.NewStreamTruncatedError(
 		fmt.Sprintf("Bedrock Converse stream ended before messageStop (events: %d, last event: %q)", progress.eventCount, progress.lastEventType),
 		io.ErrUnexpectedEOF,
 	)

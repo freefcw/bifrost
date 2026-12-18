@@ -3,9 +3,7 @@ package bifrost
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -13,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
+	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -66,23 +64,7 @@ func cooldownError(ctx *schemas.BifrostContext, provider schemas.ModelProvider) 
 }
 
 func connectionFailed(err *schemas.BifrostError) bool {
-	if err == nil || err.Error == nil || err.Error.Type == nil {
-		return false
-	}
-	field := err.Error
-	var blocked *providerUtils.DialBlockedError
-	if errors.As(field.Error, &blocked) {
-		return false
-	}
-	switch *field.Type {
-	case schemas.ProviderConnectionFailed:
-		return field.Message != schemas.ErrProviderStreamTruncated
-	case schemas.RequestTimedOut:
-		// Only a dial timeout establishes unreachability. Slow generation does not.
-		var op *net.OpError
-		return errors.As(field.Error, &op) && op.Op == "dial"
-	}
-	return false
+	return err != nil && err.LocalConnectionFailure
 }
 
 // finish counts one terminal result per request after retries. Concurrent failures
@@ -186,10 +168,8 @@ func endpointID(base string, key *schemas.Key, model string) string {
 			target = k.Endpoints.Mantle.GetValue()
 		}
 	case key.SageMakerKeyConfig != nil:
-		k := key.SageMakerKeyConfig
-		region = k.Region.GetValue()
-		if k.Endpoints != nil && k.Endpoints.Runtime.GetValue() != "" {
-			target = k.Endpoints.Runtime.GetValue()
+		if host := sagemaker.RuntimeHostForModel(key.SageMakerKeyConfig, model, alias); host != "" {
+			target = "https://" + host
 		}
 	case alias != nil && alias.BasetenAliasCfg != nil && alias.DeploymentURL.GetValue() != "":
 		target = alias.DeploymentURL.GetValue()
