@@ -92,3 +92,9 @@ func dsmlChunkDecoder(f *bedrock.DSMLStreamFilter) func([]byte, *schemas.Bifrost
 		return nil, nil, nil
 	}
 }
+
+// ConnectionHost resolves the inference host without signing or sending a request.
+func (provider *BedrockMantleProvider) ConnectionHost(ctx *schemas.BifrostContext, key *schemas.Key, model string) string {
+	region := provider.resolveRegion(ctx, *key, model)
+	return mantleHost(mantleEndpoints(key.BedrockMantleKeyConfig), region)
+}

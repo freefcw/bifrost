@@ -1435,7 +1435,7 @@ func BenchmarkBifrostUserAgentPerRequest(b *testing.B) {
 
 func TestLocalConnectionFailureProvenance(t *testing.T) {
 	local := NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, &net.OpError{Op: "dial", Err: io.EOF})
-	if !local.LocalConnectionFailure {
+	if local.ConnectionResult() != schemas.ConnectionFailed {
 		t.Fatal("local connection failure missing")
 	}
 	body, err := json.Marshal(local)
@@ -1446,7 +1446,7 @@ func TestLocalConnectionFailureProvenance(t *testing.T) {
 	if err := json.Unmarshal(body, &remote); err != nil {
 		t.Fatal(err)
 	}
-	if remote.LocalConnectionFailure || remote.Error == nil || remote.Error.Type == nil || *remote.Error.Type != schemas.ProviderConnectionFailed {
+	if remote.ConnectionResult() != schemas.ConnectionResponded || remote.Error == nil || remote.Error.Type == nil || *remote.Error.Type != schemas.ProviderConnectionFailed {
 		t.Fatalf("expected only the public connection error to cross the wire: %s", body)
 	}
 	for _, e := range []*schemas.BifrostError{
@@ -1454,8 +1454,34 @@ func TestLocalConnectionFailureProvenance(t *testing.T) {
 		NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, &DialBlockedError{Reason: DialBlockedPrivate}),
 		NewBifrostTimeoutError(schemas.ErrProviderRequestTimedOut, &net.OpError{Op: "read", Err: context.DeadlineExceeded}),
 	} {
-		if e.LocalConnectionFailure {
+		if e.ConnectionResult() == schemas.ConnectionFailed {
 			t.Fatalf("unexpected connection failure: %v", e)
 		}
+	}
+}
+
+func TestTransportConnectionOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want schemas.ConnectionOutcome
+	}{
+		{"pool full", fmt.Errorf("client: %w", fasthttp.ErrNoFreeConns), schemas.ConnectionUnknown},
+		{"policy", &DialBlockedError{Reason: DialBlockedPrivate}, schemas.ConnectionUnknown},
+		{"cancelled", context.Canceled, schemas.ConnectionUnknown},
+		{"read timeout", &net.OpError{Op: "read", Err: context.DeadlineExceeded}, schemas.ConnectionUnknown},
+		{"timeout without headers", fasthttp.ErrTimeout, schemas.ConnectionUnknown},
+		{"dial timeout", &net.OpError{Op: "dial", Err: context.DeadlineExceeded}, schemas.ConnectionFailed},
+		{"fast dial timeout", fasthttp.ErrDialTimeout, schemas.ConnectionFailed},
+		{"DNS", &net.DNSError{IsNotFound: true}, schemas.ConnectionFailed},
+		{"body timeout", &responseBodyError{fasthttp.ErrTimeout}, schemas.ConnectionResponded},
+		{"short body", &responseBodyError{io.ErrUnexpectedEOF}, schemas.ConnectionResponded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewBifrostUpstreamConnectionError(schemas.ErrProviderDoRequest, tc.err)
+			if got := e.ConnectionResult(); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

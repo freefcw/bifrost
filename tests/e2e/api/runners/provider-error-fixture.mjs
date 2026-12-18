@@ -295,6 +295,12 @@ const server = http.createServer((req, res) => {
 			completion.choices[0].message.content = marker ? JSON.stringify({ tier: marker.tier }) : "no idea";
 			return send(200, {}, JSON.stringify(completion));
 		}
+		if (model === "upstream-short-json") {
+			// A complete HTTP header followed by a truncated, non-streaming response.
+			const socket = res.socket;
+			res.writeHead(200, { "Content-Type": "application/json", "Content-Length": 4096, "Connection": "close" });
+			return res.end('{"id":"partial"', () => socket.end());
+		}
 		if (model === "upstream-fixed-length-short" || model === "upstream-fixed-length-ok") {
 			// finish_reason makes this semantically complete even without [DONE].
 			// Only the transport's Content-Length check can reject the short body.

@@ -5104,3 +5104,10 @@ func downgradeExtendedCacheTTLInBedrockRequest(req *BedrockConverseRequest) {
 		}
 	}
 }
+
+// ConnectionHost resolves the inference host without signing or sending a request.
+func (provider *BedrockProvider) ConnectionHost(ctx *schemas.BifrostContext, key *schemas.Key, model string) string {
+	region := resolveBedrockRegion(ctx, *key, model)
+	surface := resolveBedrockSurface(ctx, *key, model)
+	return provider.serviceHost(bedrockEndpoints(key.BedrockKeyConfig), surface.host, region)
+}

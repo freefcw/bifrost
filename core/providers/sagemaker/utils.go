@@ -75,27 +75,6 @@ func modelRegion(cfg *schemas.SageMakerKeyConfig, id modelID, alias *schemas.Ali
 	return ""
 }
 
-// RuntimeHostForModel identifies the host before dispatch, using the same
-// model, region and endpoint rules as chatTarget without minting a token.
-func RuntimeHostForModel(cfg *schemas.SageMakerKeyConfig, model string, alias *schemas.AliasConfig) string {
-	if alias != nil {
-		model = alias.ModelID
-	}
-	var id modelID
-	if model != "" {
-		var err *schemas.BifrostError
-		id, err = parseModelID(model)
-		if err != nil {
-			return ""
-		}
-	}
-	region := modelRegion(cfg, id, alias)
-	if region == "" {
-		return ""
-	}
-	return runtimeHost(cfg, region)
-}
-
 // runtimeHost returns the runtime host: the configured override, else the regional public host.
 func runtimeHost(cfg *schemas.SageMakerKeyConfig, region string) string {
 	if cfg != nil && cfg.Endpoints != nil {
@@ -150,4 +129,21 @@ func bedrockKeyConfig(cfg *schemas.SageMakerKeyConfig) *schemas.BedrockKeyConfig
 		ExternalID:      cfg.ExternalID,
 		RoleSessionName: cfg.RoleSessionName,
 	}
+}
+
+// ConnectionHost resolves the inference host without signing or sending a request.
+func (provider *SageMakerProvider) ConnectionHost(ctx *schemas.BifrostContext, key *schemas.Key, model string) string {
+	var id modelID
+	if model != "" {
+		var err *schemas.BifrostError
+		id, err = parseModelID(model)
+		if err != nil {
+			return ""
+		}
+	}
+	region, err := resolveRegion(ctx, *key, id)
+	if err != nil {
+		return ""
+	}
+	return runtimeHost(key.SageMakerKeyConfig, region)
 }

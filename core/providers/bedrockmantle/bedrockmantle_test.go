@@ -566,3 +566,13 @@ func TestBedrockMantleResponsesKeepsExplicitEmptyRequired(t *testing.T) {
 	require.True(t, ok, "required: [] was dropped before Mantle: %s", captured)
 	require.Equal(t, []any{}, required)
 }
+
+func TestConnectionHostUsesMantleOverride(t *testing.T) {
+	provider := &bedrockmantle.BedrockMantleProvider{}
+	key := &schemas.Key{BedrockMantleKeyConfig: &schemas.BedrockMantleKeyConfig{
+		Endpoints: &schemas.BedrockEndpoints{Mantle: schemas.NewSecretVar("https://private.example/")},
+	}}
+	for _, region := range []string{"eu-west-1", "us-east-1"} {
+		require.Equal(t, "private.example", provider.ConnectionHost(nil, key, region+"/openai.gpt-oss-120b"))
+	}
+}

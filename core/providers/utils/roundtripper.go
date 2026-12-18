@@ -201,7 +201,7 @@ func (t *contextTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Requ
 		hc.ReleaseReader(br)
 		if err != nil {
 			hc.CloseConn(cc)
-			return false, watcher.classify(err)
+			return false, &responseBodyError{watcher.classify(err)}
 		}
 		// The watcher must not outlive our ownership of the socket: once the
 		// connection is pooled, a late cancellation would close a connection
@@ -300,6 +300,12 @@ func readResponseHeaders(resp *fasthttp.Response, br *bufio.Reader) error {
 		}
 	}
 }
+
+// responseBodyError preserves evidence that the final response headers arrived,
+// even when reading the body returns a generic timeout or unexpected EOF.
+type responseBodyError struct{ error }
+
+func (e *responseBodyError) Unwrap() error { return e.error }
 
 // readBufferedBody mirrors the body half of Response.ReadLimitBody (fasthttp
 // v1.74.0 http.go:1657-1673) once readResponseHeaders has parsed the headers:

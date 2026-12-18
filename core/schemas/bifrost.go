@@ -2327,6 +2327,32 @@ func (bs BifrostStreamChunk) MarshalJSON() ([]byte, error) {
 	return []byte("{}"), nil
 }
 
+// ConnectionOutcome describes reachability independently of the request's result.
+// Only the local transport can supply this evidence.
+type ConnectionOutcome uint8
+
+const (
+	// ConnectionUnspecified lets provider API errors use their HTTP status.
+	ConnectionUnspecified ConnectionOutcome = iota
+	ConnectionUnknown                       // No evidence, e.g. a local connection pool was full.
+	ConnectionFailed
+	ConnectionResponded
+)
+
+// ConnectionResult resolves transport evidence before interpreting provider API errors.
+func (e *BifrostError) ConnectionResult() ConnectionOutcome {
+	if e == nil {
+		return ConnectionResponded
+	}
+	if e.ConnectionOutcome != ConnectionUnspecified {
+		return e.ConnectionOutcome
+	}
+	if !e.IsBifrostError && e.StatusCode != nil {
+		return ConnectionResponded
+	}
+	return ConnectionUnknown
+}
+
 // BifrostError represents an error from the Bifrost system.
 //
 // PLUGIN DEVELOPERS: When creating BifrostError in PreLLMHook or PostLLMHook, you can set AllowFallbacks:
@@ -2334,15 +2360,15 @@ func (bs BifrostStreamChunk) MarshalJSON() ([]byte, error) {
 // - AllowFallbacks = &false: Bifrost will return this error immediately, no fallbacks
 // - AllowFallbacks = nil: Treated as true by default (fallbacks allowed for resilience)
 type BifrostError struct {
-	LocalConnectionFailure bool                    `json:"-"` // Set only by the local transport. A remote gateway can return the same public error type.
-	EventID                *string                 `json:"event_id,omitempty"`
-	Type                   *string                 `json:"type,omitempty"`
-	IsBifrostError         bool                    `json:"is_bifrost_error"`
-	StatusCode             *int                    `json:"status_code,omitempty"`
-	Error                  *ErrorField             `json:"error"`
-	AllowFallbacks         *bool                   `json:"-"` // Optional: Controls fallback behavior (nil = true by default)
-	StreamControl          *StreamControl          `json:"-"` // Optional: Controls stream behavior
-	ExtraFields            BifrostErrorExtraFields `json:"extra_fields"`
+	ConnectionOutcome ConnectionOutcome       `json:"-"`
+	EventID           *string                 `json:"event_id,omitempty"`
+	Type              *string                 `json:"type,omitempty"`
+	IsBifrostError    bool                    `json:"is_bifrost_error"`
+	StatusCode        *int                    `json:"status_code,omitempty"`
+	Error             *ErrorField             `json:"error"`
+	AllowFallbacks    *bool                   `json:"-"` // Optional: Controls fallback behavior (nil = true by default)
+	StreamControl     *StreamControl          `json:"-"` // Optional: Controls stream behavior
+	ExtraFields       BifrostErrorExtraFields `json:"extra_fields"`
 }
 
 // PopulateExtraFields sets RequestType, Provider, OriginalModelRequested, and ResolvedModelUsed on the

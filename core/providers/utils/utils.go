@@ -3589,19 +3589,37 @@ func NewBifrostOperationError(message string, err error) *schemas.BifrostError {
 	}
 }
 
+// transportOutcome distinguishes a failure to reach the upstream from a
+// local refusal or an incomplete response after the upstream answered.
+func transportOutcome(err error, fallback schemas.ConnectionOutcome) schemas.ConnectionOutcome {
+	var body *responseBodyError
+	var blocked *DialBlockedError
+	var op *net.OpError
+	var netErr net.Error
+	switch {
+	case errors.As(err, &body):
+		return schemas.ConnectionResponded
+	case err == nil, errors.Is(err, fasthttp.ErrNoFreeConns), errors.As(err, &blocked), errors.Is(err, context.Canceled):
+		return schemas.ConnectionUnknown
+	case errors.Is(err, fasthttp.ErrDialTimeout), errors.As(err, &op) && op.Op == "dial":
+		return schemas.ConnectionFailed
+	case errors.Is(err, fasthttp.ErrTimeout), errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return schemas.ConnectionUnknown
+	default:
+		return fallback
+	}
+}
+
 // NewBifrostTimeoutError creates a standardized error for provider request timeout errors.
 // Sets StatusCode to 504 (Gateway Timeout) and Error.Type to RequestTimedOut,
 // consistent with HandleStreamTimeout for streaming requests.
 func NewBifrostTimeoutError(message string, err error) *schemas.BifrostError {
 	statusCode := 504
 	errorType := schemas.RequestTimedOut
-	// A response timeout alone does not establish that the host is unreachable.
-	var op *net.OpError
-	var blocked *DialBlockedError
 	return &schemas.BifrostError{
-		LocalConnectionFailure: errors.As(err, &op) && op.Op == "dial" && !errors.As(err, &blocked),
-		IsBifrostError:         true,
-		StatusCode:             &statusCode,
+		ConnectionOutcome: transportOutcome(err, schemas.ConnectionUnknown),
+		IsBifrostError:    true,
+		StatusCode:        &statusCode,
 		Error: &schemas.ErrorField{
 			Message: message,
 			Type:    &errorType,
@@ -3685,22 +3703,22 @@ func NewBifrostUpstreamConnectionError(message string, err error) *schemas.Bifro
 	if errors.As(err, &blocked) {
 		message = blocked.Error()
 	}
-	return upstreamConnectionError(message, err, blocked == nil)
+	return upstreamConnectionError(message, err, transportOutcome(err, schemas.ConnectionFailed))
 }
 
 // NewStreamTruncatedError preserves the public connection error for a stream
 // that ended prematurely. The provider had already accepted the connection.
 func NewStreamTruncatedError(message string, err error) *schemas.BifrostError {
-	return upstreamConnectionError(message, err, false)
+	return upstreamConnectionError(message, err, schemas.ConnectionResponded)
 }
 
-func upstreamConnectionError(message string, err error, failed bool) *schemas.BifrostError {
+func upstreamConnectionError(message string, err error, outcome schemas.ConnectionOutcome) *schemas.BifrostError {
 	statusCode := 502
 	errorType := schemas.ProviderConnectionFailed
 	return &schemas.BifrostError{
-		LocalConnectionFailure: failed,
-		IsBifrostError:         false,
-		StatusCode:             &statusCode,
+		ConnectionOutcome: outcome,
+		IsBifrostError:    false,
+		StatusCode:        &statusCode,
 		Error: &schemas.ErrorField{
 			Message: message,
 			Type:    &errorType,

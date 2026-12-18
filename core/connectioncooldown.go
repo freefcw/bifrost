@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -63,16 +63,14 @@ func cooldownError(ctx *schemas.BifrostContext, provider schemas.ModelProvider) 
 	}
 }
 
-func connectionFailed(err *schemas.BifrostError) bool {
-	return err != nil && err.LocalConnectionFailure
-}
-
 // finish counts one terminal result per request after retries. Concurrent failures
 // in the same generation count towards the threshold, but once the circuit opens
 // neither delayed results nor a probe invalidated by an operator can change it.
 func (c *connectionCooldown) finish(admitted *connectionState, now time.Time, cfg *schemas.NetworkConfig, err *schemas.BifrostError, cancelled bool, keyName string) {
-	failed := !cancelled && connectionFailed(err)
-	responded := !cancelled && (err == nil || (!err.IsBifrostError && err.StatusCode != nil))
+	outcome := err.ConnectionResult()
+	if cancelled {
+		outcome = schemas.ConnectionUnknown
+	}
 	var generation uint64
 	if admitted != nil {
 		generation = admitted.generation
@@ -87,7 +85,7 @@ func (c *connectionCooldown) finish(admitted *connectionState, now time.Time, cf
 			return
 		}
 		switch {
-		case failed:
+		case outcome == schemas.ConnectionFailed:
 			next.failedKey = keyName
 			if next.failures < 1<<31-1 {
 				next.failures++
@@ -106,7 +104,7 @@ func (c *connectionCooldown) finish(admitted *connectionState, now time.Time, cf
 				next.until = now.Add(next.delay)
 				next.generation++
 			}
-		case responded:
+		case outcome == schemas.ConnectionResponded:
 			if next.failures == 0 {
 				return
 			}
@@ -126,20 +124,42 @@ func (c *connectionCooldown) finish(admitted *connectionState, now time.Time, cf
 	}
 }
 
+// Regional providers resolve the same host for admission and dispatch.
+// The model and context already carry the selected key's alias.
+type connectionHostResolver interface {
+	ConnectionHost(ctx *schemas.BifrostContext, key *schemas.Key, model string) string
+}
+
+func newEndpointPool(provider schemas.Provider, baseURL string) endpointPool {
+	resolver, _ := provider.(connectionHostResolver)
+	return endpointPool{baseURL: baseURL, resolver: resolver}
+}
+
 // A queue spans a single provider configuration. Key and alias overrides can
 // address different servers within that queue. Never index by a credential or
 // a caller-supplied model, and never return the configured URL to the client.
 type endpointPool struct {
+	resolver    connectionHostResolver
 	baseURL     string
 	endpoints   sync.Map // opaque endpoint id -> *connectionCooldown
 	hasFailures atomic.Bool
 }
 
-func endpointID(base string, key *schemas.Key, model string) string {
-	target := base
+func (p *endpointPool) endpointID(key *schemas.Key, model string) string {
+	target := p.baseURL
 	alias := key.Aliases.ResolveConfig(model)
 	region := ""
 	switch {
+	case p.resolver != nil:
+		var ctx *schemas.BifrostContext
+		if alias != nil {
+			ctx = schemas.NewBifrostContextWithValue(context.Background(), schemas.NoDeadline, schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: model, Config: alias})
+			defer ctx.Cancel()
+			model = alias.ModelID
+		}
+		if host := p.resolver.ConnectionHost(ctx, key, model); host != "" {
+			target = "https://" + host
+		}
 	case key.AzureKeyConfig != nil:
 		target = key.AzureKeyConfig.Endpoint.GetValue()
 		if alias != nil && alias.AzureAliasCfg != nil && alias.Endpoint.GetValue() != "" {
@@ -155,27 +175,11 @@ func endpointID(base string, key *schemas.Key, model string) string {
 		target = key.DatabricksKeyConfig.WorkspaceURL.GetValue()
 	case key.VertexKeyConfig != nil:
 		region = key.VertexKeyConfig.Region.GetValue()
-	case key.BedrockKeyConfig != nil:
-		k := key.BedrockKeyConfig
-		region = k.Region.GetValue()
-		if k.Endpoints != nil && k.Endpoints.Runtime.GetValue() != "" {
-			target = k.Endpoints.Runtime.GetValue()
-		}
-	case key.BedrockMantleKeyConfig != nil:
-		k := key.BedrockMantleKeyConfig
-		region = k.Region.GetValue()
-		if k.Endpoints != nil && k.Endpoints.Mantle.GetValue() != "" {
-			target = k.Endpoints.Mantle.GetValue()
-		}
-	case key.SageMakerKeyConfig != nil:
-		if host := sagemaker.RuntimeHostForModel(key.SageMakerKeyConfig, model, alias); host != "" {
-			target = "https://" + host
-		}
 	case alias != nil && alias.BasetenAliasCfg != nil && alias.DeploymentURL.GetValue() != "":
 		target = alias.DeploymentURL.GetValue()
 	}
 	if target == "" {
-		target = base
+		target = p.baseURL
 	}
 	if target == "" {
 		if alias != nil && alias.Region.GetValue() != "" {
@@ -204,7 +208,7 @@ func (p *endpointPool) blocked(key *schemas.Key, model string) bool {
 	if !p.hasFailures.Load() {
 		return false
 	}
-	v, ok := p.endpoints.Load(endpointID(p.baseURL, key, model))
+	v, ok := p.endpoints.Load(p.endpointID(key, model))
 	return ok && v.(*connectionCooldown).blocked()
 }
 
@@ -272,7 +276,7 @@ func (a *connectionAttempt) start(key *schemas.Key) bool {
 	if a.singleKey != nil {
 		key = a.singleKey
 	}
-	id := endpointID(a.pool.baseURL, key, a.model)
+	id := a.pool.endpointID(key, a.model)
 	if a.id == id {
 		a.keyName = key.Name
 		return true

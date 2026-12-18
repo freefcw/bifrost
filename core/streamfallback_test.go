@@ -2,6 +2,7 @@ package bifrost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/sagemaker"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/valyala/fasthttp"
 )
 
 // Regression tests for https://github.com/maximhq/bifrost/issues/4788.
@@ -2376,6 +2379,10 @@ func TestConnectionCooldown(t *testing.T) {
 	}
 }
 
+func connectionFailed(err *schemas.BifrostError) bool {
+	return err.ConnectionResult() == schemas.ConnectionFailed
+}
+
 func TestConnectionCooldownClassification(t *testing.T) {
 	for _, status := range []int{401, 429, 500, 502, 503} {
 		if connectionFailed(&schemas.BifrostError{StatusCode: &status, Error: &schemas.ErrorField{Type: schemas.Ptr("api_error")}}) {
@@ -2551,11 +2558,12 @@ func TestConnectionCooldownEndpointIsolation(t *testing.T) {
 }
 
 func TestConnectionCooldownAzureAlias(t *testing.T) {
+	var pool endpointPool
 	k := &schemas.Key{AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar("https://one.example")}, Aliases: schemas.KeyAliases{
 		"one": {AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar("https://ONE.example:443/path?secret=1")}},
 		"two": {AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar("https://two.example")}},
 	}}
-	if endpointID("", k, "one") != endpointID("", k, "base") || endpointID("", k, "one") == endpointID("", k, "two") {
+	if pool.endpointID(k, "one") != pool.endpointID(k, "base") || pool.endpointID(k, "one") == pool.endpointID(k, "two") {
 		t.Fatal("wrong alias isolation")
 	}
 }
@@ -2622,7 +2630,7 @@ func TestConnectionCooldownSageMaker(t *testing.T) {
 			"eu":       {ModelID: "ep", Region: schemas.NewSecretVar("eu-west-1")},
 			"explicit": {ModelID: "eu-west-1/ep", Region: schemas.NewSecretVar("us-east-1")},
 		}}
-	pool := &endpointPool{}
+	pool := &endpointPool{resolver: &sagemaker.SageMakerProvider{}}
 	attempt := connectionAttempt{pool: pool, model: "us-east-1/ep", config: &schemas.NetworkConfig{ConnectionCooldownSeconds: 30}}
 	if !attempt.start(key) {
 		t.Fatal("initial request blocked")
@@ -2634,19 +2642,33 @@ func TestConnectionCooldownSageMaker(t *testing.T) {
 		}
 	}
 	for _, model := range []string{"eu-west-1/ep", "eu", "explicit"} {
-		if pool.blocked(key, model) || endpointID("", key, model) != endpointID("", key, "eu-west-1/ep") {
+		if pool.blocked(key, model) || pool.endpointID(key, model) != pool.endpointID(key, "eu-west-1/ep") {
 			t.Errorf("%s should use the independent EU host", model)
 		}
 	}
 	key.SageMakerKeyConfig.Endpoints = &schemas.SageMakerEndpoints{Runtime: schemas.NewSecretVar("runtime.example.com")}
-	if endpointID("", key, "eu") != endpointID("", key, "us-east-1/ep") {
+	if pool.endpointID(key, "eu") != pool.endpointID(key, "us-east-1/ep") {
 		t.Error("shared runtime override must share cooldown")
 	}
 }
 
-// Refuse tunnels locally so both attempts exercise the real SageMaker client
-// and expose the host it would dial without contacting AWS.
-func TestConnectionCooldownSageMakerDispatch(t *testing.T) {
+// A local proxy refuses tunnels and records the actual destinations without contacting AWS.
+func TestConnectionCooldownRegionalDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		provider schemas.ModelProvider
+		key      schemas.Key
+		host     string
+		model    string
+	}{
+		{schemas.SageMaker, schemas.Key{SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")}}, "runtime.sagemaker.%s.amazonaws.com:443", "ep"},
+		{schemas.Bedrock, schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{Region: schemas.NewSecretVar("us-east-1")}}, "bedrock-runtime.%s.amazonaws.com:443", "amazon.nova-lite-v1:0"},
+		{schemas.BedrockMantle, schemas.Key{BedrockMantleKeyConfig: &schemas.BedrockMantleKeyConfig{Region: schemas.NewSecretVar("us-east-1")}}, "bedrock-mantle.%s.api.aws:443", "amazon.nova-lite-v1:0"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) { checkRegionalDispatch(t, tc.provider, tc.key, tc.host, tc.model) })
+	}
+}
+
+func checkRegionalDispatch(t *testing.T, provider schemas.ModelProvider, key schemas.Key, host, model string) {
 	var mu sync.Mutex
 	var hosts []string
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2657,23 +2679,25 @@ func TestConnectionCooldownSageMakerDispatch(t *testing.T) {
 	}))
 	defer proxy.Close()
 	account := NewMockAccount()
-	account.AddProviderWithBaseURL(schemas.SageMaker, 1, 1, "")
-	cfg := account.configs[schemas.SageMaker]
+	account.AddProviderWithBaseURL(provider, 1, 1, "")
+	cfg := account.configs[provider]
 	cfg.NetworkConfig.MaxRetries = 0
 	cfg.ProxyConfig = &schemas.ProxyConfig{Type: schemas.HTTPProxy, URL: schemas.NewSecretVar(proxy.URL)}
-	account.SetKeysForProvider(schemas.SageMaker, []schemas.Key{{
-		ID: "regional", Value: *schemas.NewSecretVar("test-token"), Models: schemas.WhiteList{"*"}, Weight: 1,
-		SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
-	}})
+	key.ID, key.Value, key.Models, key.Weight = "regional", *schemas.NewSecretVar("test-token"), schemas.WhiteList{"*"}, 1
+	key.Aliases = schemas.KeyAliases{
+		"eu":     {ModelID: model, Region: schemas.NewSecretVar("eu-west-1")},
+		"prefix": {ModelID: "ap-south-1/" + model, Region: schemas.NewSecretVar("us-east-1")},
+	}
+	account.SetKeysForProvider(provider, []schemas.Key{key})
 	client := newStreamTestClient(t, account)
 	for _, tc := range []struct {
 		model  string
 		status int
 	}{
-		{"ep", 502}, {"us-east-1/other", 503}, {"eu-west-1/ep", 502},
+		{model, 502}, {"us-east-1/" + model, 503}, {"eu", 502}, {"eu-west-1/" + model, 503}, {"prefix", 502}, {"ap-south-1/" + model, 503},
 	} {
 		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
-		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.SageMaker, Model: tc.model,
+		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: provider, Model: tc.model,
 			Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
 		ctx.Cancel()
 		if err == nil || err.StatusCode == nil || *err.StatusCode != tc.status {
@@ -2682,7 +2706,145 @@ func TestConnectionCooldownSageMakerDispatch(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(hosts, []string{"runtime.sagemaker.us-east-1.amazonaws.com:443", "runtime.sagemaker.eu-west-1.amazonaws.com:443"}) {
+	if !slices.Equal(hosts, []string{fmt.Sprintf(host, "us-east-1"), fmt.Sprintf(host, "eu-west-1"), fmt.Sprintf(host, "ap-south-1")}) {
 		t.Fatalf("unexpected proxy destinations: %v", hosts)
+	}
+}
+
+func cooldownHTTPClient(t *testing.T, connections int, handler http.HandlerFunc) *Bifrost {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.OpenAI, 4, 4, server.URL)
+	account.keys[schemas.OpenAI][0].Models = schemas.WhiteList{"*"}
+	cfg := &account.configs[schemas.OpenAI].NetworkConfig
+	cfg.MaxRetries = 0
+	cfg.MaxConnsPerHost = connections
+	cfg.DefaultRequestTimeoutInSeconds = 1
+	return newStreamTestClient(t, account)
+}
+
+func TestConnectionCooldownBufferedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"truncated", 502}, {"slow", 504}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			release := make(chan struct{})
+			secondStarted := make(chan struct{})
+			client := cooldownHTTPClient(t, 2, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				hit := hits.Add(1)
+				if hit == 2 && tc.name == "slow" {
+					close(secondStarted)
+					<-release
+					return
+				}
+				if hit == 1 {
+					w.Header().Set("Content-Length", "4096")
+					w.Header().Set("Connection", "close")
+					fmt.Fprint(w, `{"id":"started"`)
+					w.(http.Flusher).Flush()
+					if tc.name == "slow" {
+						<-release
+					}
+					return
+				}
+				fmt.Fprint(w, `{"id":"ok","object":"chat.completion","model":"fast","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			})
+			defer close(release)
+			// Start with an expired cooldown so the first response must also end probe mode.
+			q, _ := client.requestQueues.Load(schemas.OpenAI)
+			pool := &q.(*ProviderQueue).connections
+			c := &connectionCooldown{}
+			c.state.Store(&connectionState{failures: 1, until: time.Now().Add(-time.Second), delay: time.Second})
+			pool.endpoints.Store(pool.endpointID(&schemas.Key{}, "gpt-4o-mini"), c)
+			pool.hasFailures.Store(true)
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+			defer ctx.Cancel()
+			_, err := client.ChatCompletionRequest(ctx, ttftChatRequest())
+			if err == nil || err.StatusCode == nil || *err.StatusCode != tc.status {
+				t.Fatalf("expected request error %d, got %v", tc.status, err)
+			}
+			rows, _ := client.ConnectionHealth(schemas.OpenAI)
+			if len(rows) != 1 || rows[0].State != "available" || rows[0].Failures != 0 {
+				t.Errorf("received HTTP response but still restricted: %+v", rows)
+			}
+			if tc.name == "slow" {
+				// A second slow call must not reserve another exclusive recovery probe.
+				slowCtx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+				done := make(chan struct{})
+				go func() { defer close(done); _, _ = client.ChatCompletionRequest(slowCtx, ttftChatRequest()) }()
+				defer func() { slowCtx.Cancel(); <-done }()
+				select {
+				case <-secondStarted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("second call never reached the upstream")
+				}
+			}
+			fast := ttftChatRequest()
+			fast.Model = "fast"
+			if _, e := client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), fast); e != nil {
+				t.Fatalf("healthy request blocked: %v", e)
+			}
+		})
+	}
+}
+
+func TestConnectionCooldownStreamingPoolFull(t *testing.T) {
+	release := make(chan struct{})
+	client := cooldownHTTPClient(t, 1, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "fast") {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"id":"ok","object":"chat.completion","model":"fast","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":"hello"}}]}`)
+		fmt.Fprintln(w)
+		w.(http.Flusher).Flush()
+		<-release
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	ctx := func() *schemas.BifrostContext {
+		return schemas.NewBifrostContext(context.Background(), time.Now().Add(6*time.Second))
+	}
+	stream, err := client.ChatCompletionStreamRequest(ctx(), ttftChatRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ChatCompletionStreamRequest(ctx(), ttftChatRequest())
+	if err == nil || err.Error == nil || !errors.Is(err.Error.Error, fasthttp.ErrNoFreeConns) {
+		t.Fatalf("expected pool exhaustion: %v", err)
+	}
+	unblock()
+	drainChatStream(stream)
+	fast := ttftChatRequest()
+	fast.Model = "fast"
+	if _, err := client.ChatCompletionRequest(ctx(), fast); err != nil {
+		t.Fatalf("pool saturation blocked healthy model: %v", err)
+	}
+}
+
+func TestConnectionCooldownUnknownProbe(t *testing.T) {
+	var c connectionCooldown
+	now := time.Now()
+	previous := connectionState{generation: 2, failures: 2, delay: time.Minute, until: now}
+	c.state.Store(&previous)
+	probe, ok := c.admit(now)
+	if !ok {
+		t.Fatal("missing probe")
+	}
+	c.finish(probe, now, &schemas.NetworkConfig{}, &schemas.BifrostError{ConnectionOutcome: schemas.ConnectionUnknown, StatusCode: schemas.Ptr(502)}, false, "key")
+	if got := c.state.Load(); *got != previous {
+		t.Fatalf("inconclusive result changed prior evidence: %+v", got)
+	}
+	if _, ok := c.admit(now); !ok {
+		t.Fatal("probe slot was not released")
 	}
 }

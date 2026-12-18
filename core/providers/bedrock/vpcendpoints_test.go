@@ -449,3 +449,17 @@ func BenchmarkBedrockPrivateDialBlocked(b *testing.B) {
 		_, _ = dial(ctx, "tcp", addr)
 	}
 }
+
+func TestConnectionHostUsesBedrockSurfaceAndOverrides(t *testing.T) {
+	provider := &BedrockProvider{runtimeHost: "default-runtime.example"}
+	key := &schemas.Key{BedrockKeyConfig: &schemas.BedrockKeyConfig{
+		Region:    schemas.NewSecretVar("us-east-1"),
+		Endpoints: &schemas.BedrockEndpoints{Mantle: schemas.NewSecretVar("https://mantle.example/")},
+	}}
+	require.Equal(t, "default-runtime.example", provider.ConnectionHost(nil, key, "eu-west-1/amazon.nova-lite-v1:0"))
+	require.Equal(t, "mantle.example", provider.ConnectionHost(nil, key, "openai.gpt-oss-120b"))
+	key.BedrockKeyConfig.Endpoints.Runtime = schemas.NewSecretVar("https://private.example/")
+	for _, region := range []string{"eu-west-1", "us-east-1"} {
+		require.Equal(t, "private.example", provider.ConnectionHost(nil, key, region+"/amazon.nova-lite-v1:0"))
+	}
+}

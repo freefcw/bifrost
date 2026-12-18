@@ -109,7 +109,7 @@ func BenchmarkOpenAIURL(b *testing.B) {
 	}
 }
 
-func TestRuntimeHostForModelMatchesChatTarget(t *testing.T) {
+func TestConnectionHostMatchesChatTarget(t *testing.T) {
 	provider := &SageMakerProvider{}
 	key := schemas.Key{Value: *schemas.NewSecretVar("test-token"),
 		SageMakerKeyConfig: &schemas.SageMakerKeyConfig{Region: schemas.NewSecretVar("us-east-1")},
@@ -131,7 +131,7 @@ func TestRuntimeHostForModelMatchesChatTarget(t *testing.T) {
 			if alias != nil {
 				ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: tc.model, Config: alias})
 			}
-			host := RuntimeHostForModel(key.SageMakerKeyConfig, tc.model, alias)
+			host := provider.ConnectionHost(ctx, &key, key.Aliases.Resolve(tc.model))
 			require.Equal(t, tc.host, host)
 			target, _, _, err := provider.chatTarget(ctx, key, key.Aliases.Resolve(tc.model))
 			require.Nil(t, err)

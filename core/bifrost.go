@@ -4382,7 +4382,7 @@ func (bifrost *Bifrost) ReloadProvider(providerKey schemas.ModelProvider) error 
 
 	// Step 2: Create new ProviderQueue and wait group with updated settings.
 	newPq := &ProviderQueue{
-		connections: endpointPool{baseURL: providerConfig.NetworkConfig.BaseURL},
+		connections: newEndpointPool(provider, providerConfig.NetworkConfig.BaseURL),
 		queue:       make(chan *ChannelMessage, providerConfig.ConcurrencyAndBufferSize.BufferSize),
 		done:        make(chan struct{}),
 		signalOnce:  sync.Once{},
@@ -5297,7 +5297,7 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
-		connections: endpointPool{baseURL: config.NetworkConfig.BaseURL},
+		connections: newEndpointPool(provider, config.NetworkConfig.BaseURL),
 		queue:       make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
 		done:        make(chan struct{}),
 		signalOnce:  sync.Once{},
