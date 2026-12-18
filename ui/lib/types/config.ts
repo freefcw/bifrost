@@ -519,6 +519,8 @@ export interface NetworkConfig {
 	extra_headers_secret_vars?: Record<string, SecretVar>; // Response only: extra_headers as SecretVar objects
 	default_request_timeout_in_seconds: number;
 	connection_cooldown_seconds?: number;
+	connection_failure_threshold?: number;
+	connection_cooldown_max_seconds?: number;
 	max_retries: number;
 	retry_backoff_initial: number; // Duration in milliseconds
 	retry_backoff_max: number; // Duration in milliseconds

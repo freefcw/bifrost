@@ -2335,7 +2335,7 @@ func TestConnectionCooldown(t *testing.T) {
 	failure := providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, io.EOF)
 	stale, _ := c.admit(now)
 	first, _ := c.admit(now)
-	c.finish(first, now, 0, failure, false)
+	c.finish(first, now, &schemas.NetworkConfig{}, failure, false, "test-key")
 	if _, ok := c.admit(now.Add(29 * time.Second)); ok {
 		t.Fatal("admitted during default cooldown")
 	}
@@ -2353,7 +2353,7 @@ func TestConnectionCooldown(t *testing.T) {
 	if len(probes) != 1 {
 		t.Fatalf("admitted %d probes", len(probes))
 	}
-	c.finish(<-probes, now, 5, failure, false)
+	c.finish(<-probes, now, &schemas.NetworkConfig{ConnectionCooldownSeconds: 5, ConnectionCooldownMaxSeconds: 5}, failure, false, "test-key")
 	if _, ok := c.admit(now.Add(4 * time.Second)); ok {
 		t.Fatal("failed probe did not renew cooldown")
 	}
@@ -2362,13 +2362,13 @@ func TestConnectionCooldown(t *testing.T) {
 	if !ok || !probe.probing {
 		t.Fatal("missing next probe")
 	}
-	c.finish(probe, now, 5, failure, true)
+	c.finish(probe, now, &schemas.NetworkConfig{ConnectionCooldownSeconds: 5, ConnectionCooldownMaxSeconds: 5}, failure, true, "test-key")
 	probe, ok = c.admit(now)
 	if !ok || !probe.probing {
 		t.Fatal("cancelled probe did not release slot")
 	}
-	c.finish(probe, now, 5, nil, false)
-	c.finish(stale, now, 5, failure, false)
+	c.finish(probe, now, &schemas.NetworkConfig{ConnectionCooldownSeconds: 5, ConnectionCooldownMaxSeconds: 5}, nil, false, "test-key")
+	c.finish(stale, now, &schemas.NetworkConfig{ConnectionCooldownSeconds: 5, ConnectionCooldownMaxSeconds: 5}, failure, false, "test-key")
 	for range 2 {
 		if a, ok := c.admit(now); !ok || (a != nil && a.probing) {
 			t.Fatal("healthy traffic did not resume")
@@ -2446,5 +2446,116 @@ func TestConnectionCooldownDisabled(t *testing.T) {
 		if !connectionFailed(err) {
 			t.Fatalf("expected a fresh connection attempt, got %v", err)
 		}
+	}
+}
+
+func TestConnectionCooldownBackoffAndReset(t *testing.T) {
+	cfg := &schemas.NetworkConfig{ConnectionFailureThreshold: 2, ConnectionCooldownSeconds: 5, ConnectionCooldownMaxSeconds: 13}
+	failure := providerUtils.NewBifrostUpstreamConnectionError(schemas.ErrProviderNetworkError, io.EOF)
+	now := time.Now()
+	var c connectionCooldown
+	finish := func(err *schemas.BifrostError) {
+		t.Helper()
+		s, ok := c.admit(now)
+		if !ok {
+			t.Fatal("expected admission")
+		}
+		c.finish(s, now, cfg, err, false, "test-key")
+	}
+	finish(failure)
+	if c.blocked() {
+		t.Fatal("one failure should not open the circuit")
+	}
+	finish(nil)
+	finish(failure)
+	if c.blocked() {
+		t.Fatal("success should break consecutive failures")
+	}
+	for _, seconds := range []int{5, 10, 13, 13} {
+		finish(failure)
+		want := time.Duration(seconds) * time.Second
+		if s := c.state.Load(); s.until.Sub(now) != want || s.delay != want {
+			t.Fatalf("want %v, got %+v", want, s)
+		}
+		now = now.Add(want)
+	}
+	finish(&schemas.BifrostError{StatusCode: schemas.Ptr(429)})
+	finish(failure)
+	finish(failure)
+	if c.state.Load().delay != 5*time.Second {
+		t.Fatal("upstream response did not reset backoff")
+	}
+	var b Bifrost
+	q := &ProviderQueue{}
+	q.connections.endpoints.Store("example", &c)
+	b.requestQueues.Store(schemas.OpenAI, q)
+	probe, ok := c.admit(now.Add(5 * time.Second))
+	if !ok || !b.ResetConnectionCooldown(schemas.OpenAI, "example") {
+		t.Fatal("reset failed")
+	}
+	c.finish(probe, now, cfg, failure, false, "test-key")
+	rows, ok := b.ConnectionHealth(schemas.OpenAI)
+	if !ok || len(rows) != 1 || rows[0].State != "available" || rows[0].Failures != 0 {
+		t.Fatalf("old probe undid manual reset: %+v", rows)
+	}
+}
+
+func TestConnectionCooldownEndpointIsolation(t *testing.T) {
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"chatcmpl-1","model":"m","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	account := NewMockAccount()
+	account.AddProviderWithBaseURL(schemas.VLLM, 2, 2, "")
+	account.configs[schemas.VLLM].NetworkConfig.MaxRetries = 0
+	key := func(id, url string) schemas.Key {
+		return schemas.Key{ID: id, Name: id, Models: schemas.WhiteList{"*"}, Value: *schemas.NewSecretVar("test"), Weight: 1, VLLMKeyConfig: &schemas.VLLMKeyConfig{URL: *schemas.NewSecretVar(url), ModelName: "m"}}
+	}
+	account.SetKeysForProvider(schemas.VLLM, []schemas.Key{key("a", down.URL), key("b", down.URL+"/v1"), key("c", up.URL)})
+	client := newStreamTestClient(t, account)
+	call := func(id string) *schemas.BifrostError {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(5*time.Second))
+		if id != "" {
+			ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, id)
+		}
+		_, err := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{Provider: schemas.VLLM, Model: "m", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}}})
+		return err
+	}
+	if err := call("a"); !connectionFailed(err) {
+		t.Fatalf("expected failed connection: %v", err)
+	}
+	if err := call("b"); err == nil || err.StatusCode == nil || *err.StatusCode != 503 {
+		t.Fatalf("same server should be skipped: %v", err)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	if !client.connectionBlocked(ctx, schemas.VLLM, "m", schemas.WhiteList{"a", "b"}) || client.connectionBlocked(ctx, schemas.VLLM, "m", nil) {
+		t.Fatal("routing must respect eligible key IDs")
+	}
+	for range 5 {
+		if err := call(""); err != nil {
+			t.Fatalf("healthy server not selected: %v", err)
+		}
+	}
+	if hits.Load() != 5 {
+		t.Fatalf("healthy hits: %d", hits.Load())
+	}
+	rows, _ := client.ConnectionHealth(schemas.VLLM)
+	if len(rows) != 2 {
+		t.Fatalf("expected two distinct endpoints: %+v", rows)
+	}
+}
+
+func TestConnectionCooldownAzureAlias(t *testing.T) {
+	k := &schemas.Key{AzureKeyConfig: &schemas.AzureKeyConfig{Endpoint: *schemas.NewSecretVar("https://one.example")}, Aliases: schemas.KeyAliases{
+		"one": {AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar("https://ONE.example:443/path?secret=1")}},
+		"two": {AzureAliasCfg: &schemas.AzureAliasCfg{Endpoint: schemas.NewSecretVar("https://two.example")}},
+	}}
+	if endpointID("", k, "one") != endpointID("", k, "base") || endpointID("", k, "one") == endpointID("", k, "two") {
+		t.Fatal("wrong alias isolation")
 	}
 }

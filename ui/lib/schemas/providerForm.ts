@@ -45,6 +45,8 @@ const NetworkConfigSchema = z
 		extra_headers: z.record(z.string(), z.string()).optional(),
 		default_request_timeout_in_seconds: z.number().min(1, msg("validation.timeoutMustBeGreaterThan0Seconds")),
 		connection_cooldown_seconds: z.number().int().min(-1).max(2147483647).optional(),
+		connection_failure_threshold: z.number().int().min(0).max(2147483647).optional(),
+		connection_cooldown_max_seconds: z.number().int().min(0).max(2147483647).optional(),
 		max_retries: z.number().min(0, msg("validation.maxRetriesCannotBeNegative")),
 		retry_backoff_initial: z.number(),
 		retry_backoff_max: z.number(),

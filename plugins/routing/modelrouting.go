@@ -273,7 +273,7 @@ func (p *RoutingPlugin) visitModelRouter(
 		}
 		tier = result.Tier
 	}
-	target, ok := rules.SelectModelRouterTarget(router.Targets, tier)
+	target, ok := rules.SelectModelRouterTarget(availableRouterTargets(ctx, router, tier, provider, model), tier)
 	if !ok {
 		if conditional {
 			return passOrKeep(ctx, router.ID, name, "has no target", true, provider, model)
@@ -528,4 +528,35 @@ func resolveRouterFallbacks(ctx *schemas.BifrostContext, engine, label string, f
 		resolved = append(resolved, fallback)
 	}
 	return resolved
+}
+
+// availableRouterTargets filters only within the chosen tier. Preserve the target
+// and its fallback policy if the tier has no reachable primary.
+func availableRouterTargets(ctx *schemas.BifrostContext, router *configstore.ModelRouter, tier string, provider schemas.ModelProvider, model string) []configstoreTables.TableModelRouterTarget {
+	if len(router.Targets) < 2 {
+		return router.Targets
+	}
+	var available []configstoreTables.TableModelRouterTarget
+	positive, healthyPositive := false, false
+	for _, target := range router.Targets {
+		if target.Tier != tier || target.Weight < 0 {
+			continue
+		}
+		positive = positive || target.Weight > 0
+		choice := newRouterChoice(router, router.Name, false, target, provider, model)
+		var ids schemas.WhiteList
+		if target.KeyID != nil && strings.TrimSpace(*target.KeyID) != "" {
+			ids = schemas.WhiteList{strings.TrimSpace(*target.KeyID)}
+		}
+		if ctx.ConnectionBlocked(choice.provider, choice.model, ids) {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineModelRouter, schemas.LogLevelInfo, fmt.Sprintf("Target %s/%s in connection cooldown", choice.provider, choice.model))
+			continue
+		}
+		available = append(available, target)
+		healthyPositive = healthyPositive || target.Weight > 0
+	}
+	if len(available) == 0 || (positive && !healthyPositive) {
+		return router.Targets
+	}
+	return available
 }

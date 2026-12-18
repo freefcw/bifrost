@@ -26,12 +26,24 @@ NetworkConfig:
     default_request_timeout_in_seconds:
       type: integer
       description: Default timeout for requests
+    connection_failure_threshold:
+      type: integer
+      format: int32
+      minimum: 0
+      default: 1
+      description: Consecutive requests that fail to connect after retries before cooldown starts. Zero uses 1.
+    connection_cooldown_max_seconds:
+      type: integer
+      format: int32
+      minimum: 0
+      default: 300
+      description: Maximum cooldown in seconds. Zero uses 300. The limit is never lower than the initial interval.
     connection_cooldown_seconds:
       type: integer
       format: int32
       minimum: -1
       default: 30
-      description: Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable.
+      description: Initial seconds to skip an endpoint after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable.
     max_retries:
       type: integer
       description: Maximum number of retries
@@ -1311,4 +1323,24 @@ ListDatasheetEntriesResponse:
     limit:
       type: integer
     offset:
+      type: integer
+
+EndpointHealth:
+  type: object
+  required: [endpoint, state, failures, remaining_seconds, delay_seconds]
+  properties:
+    endpoint:
+      type: string
+      description: Opaque identifier within the provider.
+    failed_key_name:
+      type: string
+      description: Name of the last key that failed to connect, when available.
+    state:
+      type: string
+      enum: [available, degraded, cooldown, ready, probing]
+    failures:
+      type: integer
+    remaining_seconds:
+      type: integer
+    delay_seconds:
       type: integer

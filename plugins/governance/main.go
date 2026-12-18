@@ -517,6 +517,24 @@ func (p *GovernancePlugin) LoadBalanceProvider(ctx *schemas.BifrostContext, req 
 		return nil
 	}
 
+	// Keep the original chain if every primary is cooling down. Its admission
+	// gate can still return 503 and honor explicit or zero-weight fallbacks.
+	available := make([]schemas.ProviderCandidate, 0, len(weighted))
+	positive, healthyPositive := false, false
+	for _, candidate := range weighted {
+		isPositive := getWeight(candidate.Weight) > 0
+		positive = positive || isPositive
+		if ctx.ConnectionBlocked(schemas.ModelProvider(candidate.Provider), modelStr, candidate.KeyIDs) {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Provider %s in connection cooldown", candidate.Provider))
+			continue
+		}
+		available = append(available, candidate)
+		healthyPositive = healthyPositive || isPositive
+	}
+	if len(available) > 0 && (!positive || healthyPositive) {
+		weighted = available
+	}
+
 	var selectedProvider schemas.ModelProvider
 	totalWeight := 0.0
 	for _, candidate := range weighted {

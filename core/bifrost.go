@@ -215,11 +215,11 @@ type Bifrost struct {
 //     ProviderQueue, both the struct and pq.queue are eligible for GC.
 //     No explicit close is needed.
 type ProviderQueue struct {
-	cooldown   connectionCooldown
-	queue      chan *ChannelMessage // the actual request queue channel — never closed, see above
-	done       chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
-	closing    uint32               // atomic: 0 = open, 1 = closing
-	signalOnce sync.Once
+	connections endpointPool
+	queue       chan *ChannelMessage // the actual request queue channel — never closed, see above
+	done        chan struct{}        // closed by signalClosing() to signal shutdown; never written to otherwise
+	closing     uint32               // atomic: 0 = open, 1 = closing
+	signalOnce  sync.Once
 }
 
 func isLargePayloadPassthrough(ctx *schemas.BifrostContext) bool {
@@ -4382,9 +4382,10 @@ func (bifrost *Bifrost) ReloadProvider(providerKey schemas.ModelProvider) error 
 
 	// Step 2: Create new ProviderQueue and wait group with updated settings.
 	newPq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, providerConfig.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
+		connections: endpointPool{baseURL: providerConfig.NetworkConfig.BaseURL},
+		queue:       make(chan *ChannelMessage, providerConfig.ConcurrencyAndBufferSize.BufferSize),
+		done:        make(chan struct{}),
+		signalOnce:  sync.Once{},
 	}
 	newWaitGroup := &sync.WaitGroup{}
 
@@ -5296,9 +5297,10 @@ func (bifrost *Bifrost) prepareProvider(providerKey schemas.ModelProvider, confi
 
 	// Create ProviderQueue with lifecycle management
 	pq := &ProviderQueue{
-		queue:      make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
-		done:       make(chan struct{}),
-		signalOnce: sync.Once{},
+		connections: endpointPool{baseURL: config.NetworkConfig.BaseURL},
+		queue:       make(chan *ChannelMessage, config.ConcurrencyAndBufferSize.BufferSize),
+		done:        make(chan struct{}),
+		signalOnce:  sync.Once{},
 	}
 	currentWaitGroup := &sync.WaitGroup{}
 	bifrost.requestQueues.Store(providerKey, pq)
@@ -5508,7 +5510,9 @@ func (bifrost *Bifrost) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sch
 
 	pipeline := bifrost.getPluginPipeline()
 	defer bifrost.releasePluginPipeline(pipeline)
+	ctx.SetConnectionFilter(bifrost.connectionBlocked)
 	pipeline.RunPreRequestHooks(ctx, req)
+	ctx.SetConnectionFilter(nil)
 	// This path has no downstream post-hook cleanup, so drain any plugin logs
 	// emitted by PreRequestHook here to avoid them bleeding into a later request
 	// on a reused/long-lived context (e.g. realtime WS connections).
@@ -6209,7 +6213,9 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 	// (and may mutate other request fields). Mutations commit to req and are observed by
 	// all downstream phases and fallbacks. Plugin errors are non-blocking (logged + skipped).
 	preReqPipeline := bifrost.getPluginPipeline()
+	ctx.SetConnectionFilter(bifrost.connectionBlocked)
 	preReqPipeline.RunPreRequestHooks(ctx, req)
+	ctx.SetConnectionFilter(nil)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
@@ -6472,7 +6478,9 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 
 	// PreRequestHook: once-per-request phase. See handleRequest for semantics.
 	preReqPipeline := bifrost.getPluginPipeline()
+	ctx.SetConnectionFilter(bifrost.connectionBlocked)
 	preReqPipeline.RunPreRequestHooks(ctx, req)
+	ctx.SetConnectionFilter(nil)
 	bifrost.releasePluginPipeline(preReqPipeline)
 	// The session has the last word on the chain the hooks produced.
 	bifrost.resolveSessionRoute(ctx, requested, req)
@@ -6744,7 +6752,7 @@ func (bifrost *Bifrost) tryRequest(ctx *schemas.BifrostContext, req *schemas.Bif
 		pq = reroutedPq
 	}
 
-	if req.RequestType != schemas.ListModelsRequest && pq.cooldown.blocked() {
+	if req.RequestType != schemas.ListModelsRequest && bifrost.connectionBlocked(ctx, provider, model, nil) {
 		return bifrost.rejectUnqueuedRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, cooldownError(ctx, provider))
 	}
 
@@ -7143,7 +7151,7 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		pq = reroutedPq
 	}
 
-	if req.RequestType != schemas.ListModelsRequest && pq.cooldown.blocked() {
+	if req.RequestType != schemas.ListModelsRequest && bifrost.connectionBlocked(ctx, provider, model, nil) {
 		return bifrost.rejectUnqueuedStreamRequest(ctx, pipeline, preCount, msg, req.RequestType, provider, model, cooldownError(ctx, provider))
 	}
 
@@ -8673,6 +8681,22 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 						continue
 					}
 					supportedKeys = narrowCallerStorageKeys(req.Context, provider, &req.BifrostRequest, supportedKeys)
+					// Filter after pins and storage restrictions, before the weighted key pick.
+					// If all are blocked the final admission check returns the cooldown 503.
+					if len(supportedKeys) > 1 && pq.connections.hasFailures.Load() {
+						available := make([]schemas.Key, 0, len(supportedKeys))
+						for i := range supportedKeys {
+							if !pq.connections.blocked(&supportedKeys[i], model) {
+								available = append(available, supportedKeys[i])
+							}
+						}
+						if len(available) > 0 {
+							if available[0].ID != supportedKeys[0].ID {
+								canRotate = true
+							}
+							supportedKeys = available
+						}
+					}
 
 					if len(supportedKeys) == 0 {
 						// SkipKeySelection path — keyProvider stays nil, zero Key is used.
@@ -8762,17 +8786,19 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 		// triggered by CheckFirstStreamChunkForError could run against a
 		// pipeline the previous attempt's provider goroutine has already
 		// returned to the pool via its deferred finalizer.
-		seconds := config.NetworkConfig.ConnectionCooldownSeconds
-		trackConnection := seconds >= 0 && req.RequestType != schemas.ListModelsRequest
-		var attempt *connectionState
-		allowed := true
-		if trackConnection {
-			attempt, allowed = pq.cooldown.admit(time.Now())
+		var attempt connectionAttempt
+		if config.NetworkConfig.ConnectionCooldownSeconds >= 0 && req.RequestType != schemas.ListModelsRequest && len(keys) <= 1 {
+			attempt = connectionAttempt{pool: &pq.connections, config: &config.NetworkConfig, model: model}
+			if len(keys) == 1 {
+				attempt.singleKey = &keys[0]
+			}
 		}
-		if !allowed {
-			bifrostError = cooldownError(req.Context, provider.GetProviderKey())
-		} else if IsStreamRequestType(req.RequestType) {
+		if IsStreamRequestType(req.RequestType) {
 			stream, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+				if !attempt.start(&k) {
+					return nil, cooldownError(req.Context, provider.GetProviderKey())
+				}
+
 				// Arm this attempt's TTFT deadline before the provider dials: it
 				// covers the header wait and the first output chunk. The retry loop
 				// disarms and clears it once the first-chunk check settles.
@@ -8926,6 +8952,10 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}, keyProvider, req.RequestType, provider.GetProviderKey(), model, &req.BifrostRequest, bifrost.logger)
 		} else {
 			result, bifrostError = executeRequestWithRetries(req.Context, config, func(k schemas.Key) (*schemas.BifrostResponse, *schemas.BifrostError) {
+				if !attempt.start(&k) {
+					return nil, cooldownError(req.Context, provider.GetProviderKey())
+				}
+
 				if aliasConfig := k.Aliases.ResolveConfig(originalModelRequested); aliasConfig != nil {
 					resolvedModel = aliasConfig.ModelID
 					req.Context.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: originalModelRequested, Config: aliasConfig})
@@ -8964,9 +8994,7 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			}
 		}
 
-		if trackConnection && allowed {
-			pq.cooldown.finish(attempt, time.Now(), seconds, bifrostError, req.Context.Err() != nil)
-		}
+		attempt.finish(bifrostError, req.Context.Err() != nil)
 
 		// For streaming with an error, route release through the LAST attempt's
 		// finalizer (wrapped in sync.Once) so we don't double-Put into the pool

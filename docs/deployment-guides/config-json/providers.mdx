@@ -98,7 +98,9 @@ Per-provider `network_config` options (applies to all standard providers):
 | Field | Type | Description |
 |-------|------|-------------|
 | `default_request_timeout_in_seconds` | integer | Per-request timeout. For streaming requests it bounds the connection, request write and wait for response headers; the body is governed by `stream_idle_timeout_in_seconds` |
-| `connection_cooldown_seconds` | integer | Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable. |
+| `connection_failure_threshold` | integer | Consecutive requests that fail to connect after retries before cooldown starts. Zero uses 1. |
+| `connection_cooldown_max_seconds` | integer | Maximum cooldown in seconds. Zero uses 300. The limit is never lower than the initial interval. |
+| `connection_cooldown_seconds` | integer | Initial seconds to skip an endpoint after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable. |
 | `max_retries` | integer | Retry attempts on transient errors |
 | `retry_backoff_initial` | integer | Initial backoff in milliseconds |
 | `retry_backoff_max` | integer | Maximum backoff in milliseconds |

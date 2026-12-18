@@ -17,11 +17,25 @@ Together, they let you build LLM-powered applications that stay up through rate 
 
 ## Connection cooldown
 
-When the final attempt fails to connect, Bifrost skips that provider for 30 seconds. Set `network_config.connection_cooldown_seconds` per provider to change the interval. Zero uses the default and `-1` disables cooldown.
+Bifrost counts consecutive requests that fail to connect after their retry budget is exhausted. A dial timeout counts. A caller cancellation, slow generation or HTTP error does not open the circuit. The first connection failure starts a 30-second cooldown by default. To tolerate an isolated failure, set a threshold of two in the provider's network settings.
 
-During cooldown, requests follow their existing fallback chain. Without a fallback, the first connection failure retains its original error and subsequent requests receive HTTP 503 (`provider_connection_cooldown`). Once the interval expires, one incoming request probes the provider using its usual retry policy. Other requests keep skipping it. Another connection failure starts a fresh interval. An upstream HTTP response restores traffic, even if it reports an API error. There are no background probe requests.
+```json
+{
+  "network_config": {
+    "connection_failure_threshold": 2,
+    "connection_cooldown_seconds": 30,
+    "connection_cooldown_max_seconds": 300
+  }
+}
+```
 
-The state is local to each gateway process and shared across the provider’s keys, models and streaming and non-streaming requests. Replacing the provider resets it. Model listing bypasses cooldown. Dial timeouts count as connection failures, while caller cancellation, slow generation, HTTP errors and rate limits do not.
+During cooldown, weighted provider and model router selections choose among reachable candidates in the same pool or tier. Key selection skips affected addresses while respecting caller pins. If every primary is cooling down, the original route still honors its fallback chain. A request without a usable fallback receives HTTP 503 (`provider_connection_cooldown`) when its primary is skipped.
+
+After expiry, the next request to that endpoint probes it with the configured retries. Other requests keep skipping it. Each failed probe doubles the delay, giving 30, 60, 120, 240 and then 300 seconds in this example. Any upstream HTTP response clears the failure count and backoff. A cancelled probe releases the slot. Set the maximum equal to the initial interval for fixed delays or set `connection_cooldown_seconds` to `-1` to disable tracking.
+
+Under **Providers → Network**, the gateway lists observed endpoint identifiers, consecutive failures and time remaining. **Reset cooldown** permits new traffic immediately and discards late results from the previous outage. It sends no test request. The management API exposes the same actions via `GET /api/providers/{provider}/connection-health` and `PUT /api/providers/{provider}/connection-health/{endpoint}`.
+
+Each gateway process keeps its own state until the provider reloads. Configured endpoint overrides are grouped by scheme, host and port within a provider. Paths and credentials share a circuit. Where only a cloud region is known the region identifies the endpoint. Otherwise keys share the default circuit. Model discovery and operations that internally fan out across a list of keys do not contribute connection outcomes.
 
 ## Retries
 
@@ -229,7 +243,9 @@ func (a *MyAccount) GetConfigForProvider(provider schemas.ModelProvider) (*schem
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `connection_cooldown_seconds` | integer | `30` | Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable. |
+| `connection_failure_threshold` | integer | `1` | Consecutive requests that fail to connect after retries before cooldown starts. Zero uses 1. |
+| `connection_cooldown_max_seconds` | integer | `300` | Maximum cooldown in seconds. Zero uses 300. The limit is never lower than the initial interval. |
+| `connection_cooldown_seconds` | integer | `30` | Initial seconds to skip an endpoint after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable. |
 | `max_retries` | integer | `0` | Number of additional attempts after the first failure |
 | `retry_backoff_initial` | integer (ms) | `500` | Starting backoff duration in milliseconds |
 | `retry_backoff_max` | integer (ms) | `5000` | Maximum backoff cap in milliseconds |

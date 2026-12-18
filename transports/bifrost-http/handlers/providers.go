@@ -323,6 +323,8 @@ func (h *ProviderHandler) RegisterRoutes(r *router.Router, middlewares ...schema
 	// Provider CRUD operations
 	r.GET("/api/providers", lib.ChainMiddlewares(h.listProviders, middlewares...))
 	r.GET("/api/providers/{provider}", lib.ChainMiddlewares(h.getProvider, middlewares...))
+	r.GET("/api/providers/{provider}/connection-health", lib.ChainMiddlewares(h.getConnectionHealth, middlewares...))
+	r.PUT("/api/providers/{provider}/connection-health/{endpoint}", lib.ChainMiddlewares(h.resetConnectionCooldown, middlewares...))
 	r.GET("/api/providers/{provider}/keys", lib.ChainMiddlewares(h.listProviderKeys, middlewares...))
 	r.GET("/api/providers/{provider}/keys/{key_id}", lib.ChainMiddlewares(h.getProviderKey, middlewares...))
 	r.POST("/api/providers", lib.ChainMiddlewares(h.addProvider, middlewares...))
@@ -2333,4 +2335,39 @@ func providerDialTargetChanged(old *schemas.NetworkConfig, next schemas.NetworkC
 		return true
 	}
 	return next.BaseURL != "" && next.BaseURL != oldBaseURL
+}
+
+// getConnectionHealth reads local runtime state without making an upstream call.
+func (h *ProviderHandler) getConnectionHealth(ctx *fasthttp.RequestCtx) {
+	provider, err := getProviderFromCtx(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	rows, ok := h.client.ConnectionHealth(provider)
+	if !ok {
+		SendError(ctx, fasthttp.StatusNotFound, "Provider is not loaded")
+		return
+	}
+	ctx.Response.Header.Set("Cache-Control", "no-store")
+	SendJSON(ctx, rows)
+}
+
+// resetConnectionCooldown restores admission without changing stored provider configuration.
+func (h *ProviderHandler) resetConnectionCooldown(ctx *fasthttp.RequestCtx) {
+	provider, err := getProviderFromCtx(ctx)
+	if err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	if isAuthBypassed(ctx) {
+		SendError(ctx, fasthttp.StatusForbidden, "Cannot reset a connection cooldown while authentication is bypassed")
+		return
+	}
+	id, _ := ctx.UserValue("endpoint").(string)
+	if !h.client.ResetConnectionCooldown(provider, id) {
+		SendError(ctx, fasthttp.StatusNotFound, "Unknown provider endpoint")
+		return
+	}
+	h.getConnectionHealth(ctx)
 }

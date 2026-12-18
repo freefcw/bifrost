@@ -553,3 +553,18 @@ func BenchmarkWarnFallbacksOutsideAccess(b *testing.B) {
 		plugin.warnFallbacksOutsideAccess(ctx, schemas.RoutingEngineModelRouter, "Model router", "router", fallbacks)
 	}
 }
+
+func TestRouterTargetConnectionCooldown(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	router := &configstore.ModelRouter{Targets: []configstoreTables.TableModelRouterTarget{
+		{KeyID: schemas.Ptr("down"), Weight: 10}, {KeyID: schemas.Ptr("up"), Weight: 1}, {Tier: "other", Weight: 10},
+	}}
+	ctx.SetConnectionFilter(func(_ *schemas.BifrostContext, provider schemas.ModelProvider, model string, ids schemas.WhiteList) bool {
+		return provider == schemas.OpenAI && model == "m" && ids.Contains("down")
+	})
+	got := availableRouterTargets(ctx, router, "", schemas.OpenAI, "m")
+	require.Len(t, got, 1)
+	require.Equal(t, "up", *got[0].KeyID)
+	ctx.SetConnectionFilter(func(*schemas.BifrostContext, schemas.ModelProvider, string, schemas.WhiteList) bool { return true })
+	require.Equal(t, router.Targets, availableRouterTargets(ctx, router, "", schemas.OpenAI, "m"))
+}

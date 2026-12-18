@@ -8414,12 +8414,26 @@
           "minimum": 1,
           "description": "Default request timeout in seconds. For streaming requests this bounds the connection, the request write and the wait for response headers; once headers arrive, stream_idle_timeout_in_seconds governs the body."
         },
+        "connection_failure_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 1,
+          "description": "Consecutive requests that fail to connect after retries before cooldown starts. Zero uses 1."
+        },
+        "connection_cooldown_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 300,
+          "description": "Maximum cooldown in seconds. Zero uses 300. The limit is never lower than the initial interval."
+        },
         "connection_cooldown_seconds": {
           "type": "integer",
           "minimum": -1,
           "maximum": 2147483647,
           "default": 30,
-          "description": "Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
+          "description": "Initial seconds to skip an endpoint after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
         },
         "max_retries": {
           "type": "integer",
@@ -8502,12 +8516,26 @@
           "minimum": 1,
           "description": "Default request timeout in seconds. For streaming requests this bounds the connection, the request write and the wait for response headers; once headers arrive, stream_idle_timeout_in_seconds governs the body."
         },
+        "connection_failure_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 1,
+          "description": "Consecutive requests that fail to connect after retries before cooldown starts. Zero uses 1."
+        },
+        "connection_cooldown_max_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647,
+          "default": 300,
+          "description": "Maximum cooldown in seconds. Zero uses 300. The limit is never lower than the initial interval."
+        },
         "connection_cooldown_seconds": {
           "type": "integer",
           "minimum": -1,
           "maximum": 2147483647,
           "default": 30,
-          "description": "Seconds to skip a provider after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
+          "description": "Initial seconds to skip an endpoint after connection failure. Zero or omitted uses 30 seconds. Set -1 to disable."
         },
         "max_retries": {
           "type": "integer",

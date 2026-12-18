@@ -255,7 +255,7 @@ function expandScenario(sc) {
   const awaitCatalog = () => {
     if (awaitedCatalog) return;
     awaitedCatalog = true;
-    catalogWait(created.providers);
+    catalogWait(created.providers.filter((ref) => !sc.steps.some((s) => s.type === "provider" && s.ref === ref && s.unreachable)));
   };
 
   const mutation = (label, method, path, body, acceptable = [200, 201]) => {
@@ -454,7 +454,7 @@ function expandScenario(sc) {
         mutation(`create provider ${step.ref}`, "POST", ["api", "providers"], {
           provider: nameSeg(sid, step.ref),
           custom_provider_config: { base_provider_type: "openai" },
-          network_config: { base_url: "{{fixture_url}}" },
+          network_config: step.unreachable ? { base_url: "http://127.0.0.1:1", connection_failure_threshold: 2, connection_cooldown_seconds: 120 } : { base_url: "{{fixture_url}}" },
         });
         // A key is named "<provider>-<key>", which is how targets, fallbacks and pins refer to it.
         for (const k of step.keys || ["k1"]) {
@@ -896,6 +896,30 @@ function expandScenario(sc) {
 // --------------------------------------------------------------------------- //
 
 const SCENARIOS = [
+  scenario("cooldown", "Connection cooldown excludes a weighted router target until reset",
+    "Two refused connections trip the endpoint. The router skips it, and resetting the endpoint lets the next direct request dial again.",
+    (h) => [
+      { type: "provider", ref: "a", unreachable: true },
+      { type: "provider", ref: "b" },
+      { type: "router", ref: "r", cel: h.gate(), priority: 10, targets: [h.target("a", h.m("ok", "a"), { weight: 0.99 }), h.target("b", h.m("ok", "b"), { weight: 0.01 })] },
+      { type: "send", gate: false, model: h.route("a", h.m("ok", "a")), expect: { status: 502 }, label: "without the header: first failure stays below the threshold" },
+      { type: "send", gate: false, model: h.route("a", h.m("ok", "a")), expect: { status: 502 }, label: "without the header: second failure opens the circuit" },
+      { type: "send", gate: false, model: h.route("a", h.m("ok", "a")), expect: { status: 503, errorSubstr: "connection cooldown" }, label: "without the header: direct requests skip the endpoint" },
+      { type: "send", model: h.route("b", h.m("ok", "b")), expect: { provider: "b", fallback: false }, label: "the healthy target serves as primary" },
+      { type: "trail", has: ["in connection cooldown", "matched, selected target"], label: "the trail records exclusion before the weighted draw" },
+      { type: "api", method: "GET", path: ["api", "providers", h.p("a"), "connection-health"], expectStatus: 200, check: [
+        "var row = pm.response.json()[0];",
+        "if (!row || row.state !== 'cooldown' || row.failures !== 2 || !(row.remaining_seconds > 0)) throw new Error(pm.response.text());",
+        "pm.collectionVariables.set('cooldown_endpoint', row.endpoint);",
+      ], label: "health exposes failures and remaining cooldown" },
+      { type: "api", method: "PUT", path: ["api", "providers", h.p("a"), "connection-health", "{{cooldown_endpoint}}"], expectStatus: 200, check: [
+        "var row = pm.response.json()[0];",
+        "if (row.state !== 'available' || row.failures !== 0) throw new Error(pm.response.text());",
+      ], label: "an operator resets the circuit" },
+      { type: "send", gate: false, model: h.route("a", h.m("ok", "a")), expect: { status: 502 }, label: "without the header: the next request reconnects immediately" },
+      { type: "cleanup" },
+    ]),
+
   // ----- Conditions --------------------------------------------------------- //
   scenario("cel-header", "Conditional router: a header condition takes only the requests that carry it",
     "A router whose condition reads a header takes a request that carries it and routes it to its target. A request without the header is not taken: it goes to the model it asked for, and the trail shows the router passed over with the header missing.",

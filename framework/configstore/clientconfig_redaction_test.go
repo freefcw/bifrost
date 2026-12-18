@@ -756,6 +756,14 @@ func TestProviderConfigConnectionCooldownHash(t *testing.T) {
 	after, err := p.GenerateConfigHash("openai")
 	require.NoError(t, err)
 	require.NotEqual(t, before, after)
+	p.NetworkConfig.ConnectionFailureThreshold = 3
+	thresholdHash, err := p.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	require.NotEqual(t, after, thresholdHash)
+	p.NetworkConfig.ConnectionCooldownMaxSeconds = 600
+	maxHash, err := p.GenerateConfigHash("openai")
+	require.NoError(t, err)
+	require.NotEqual(t, thresholdHash, maxHash)
 	data, err := json.Marshal(p.NetworkConfig.Redacted())
 	require.NoError(t, err)
 	var got schemas.NetworkConfig

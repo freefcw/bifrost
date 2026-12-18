@@ -820,6 +820,10 @@ paths:
     $ref: "./paths/management/providers.yaml#/providers"
   /api/providers/{provider}:
     $ref: "./paths/management/providers.yaml#/providers-by-name"
+  /api/providers/{provider}/connection-health:
+    $ref: "./paths/management/providers.yaml#/provider-connection-health"
+  /api/providers/{provider}/connection-health/{endpoint}:
+    $ref: "./paths/management/providers.yaml#/provider-reset-cooldown"
   /api/providers/{provider}/refresh-models:
     $ref: "./paths/management/providers.yaml#/provider-refresh-models"
   /api/providers/{provider}/keys:

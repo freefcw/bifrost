@@ -30,6 +30,15 @@ describe("github-copilot key credentials", () => {
 });
 describe("provider connection cooldown", () => {
 	for (const schema of [networkConfigSchema, networkFormConfigSchema]) {
+		it("preserves backoff settings and refuses invalid counters", () => {
+			const settings = { connection_failure_threshold: 3, connection_cooldown_max_seconds: 600 };
+			expect(schema.parse({ ...DefaultNetworkConfig, ...settings })).toMatchObject(settings);
+			for (const name of Object.keys(settings)) {
+				for (const value of [-1, 1.5, 2147483648]) {
+					expect(schema.safeParse({ ...DefaultNetworkConfig, [name]: value }).success).toBe(false);
+				}
+			}
+		});
 		it.each([-1, 0, 45])("preserves %i seconds", (seconds) => {
 			const network = { ...DefaultNetworkConfig, connection_cooldown_seconds: seconds };
 			expect(schema.parse(network).connection_cooldown_seconds).toBe(seconds);

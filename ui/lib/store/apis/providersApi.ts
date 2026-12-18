@@ -14,6 +14,15 @@ import {
 import { DBKey, PricingOverrideMatchType, PricingOverridePatch, PricingOverrideScopeKind } from "@/lib/types/governance";
 import { baseApi } from "./baseApi";
 
+interface EndpointHealth {
+	endpoint: string;
+	failed_key_name?: string;
+	state: "available" | "degraded" | "cooldown" | "ready" | "probing";
+	failures: number;
+	remaining_seconds: number;
+	delay_seconds: number;
+}
+
 function sortProviders(a: ModelProvider, b: ModelProvider) {
 	const aIsCustom = !!a.custom_provider_config;
 	const bIsCustom = !!b.custom_provider_config;
@@ -488,6 +497,17 @@ export const providersApi = baseApi.injectEndpoints({
 			},
 		}),
 
+		getConnectionHealth: builder.query<EndpointHealth[], string>({
+			query: (provider) => ({ url: `/providers/${encodeURIComponent(provider)}/connection-health`, method: "GET" }),
+			keepUnusedDataFor: 0,
+		}),
+		resetConnectionCooldown: builder.mutation<EndpointHealth[], { provider: string; endpoint: string }>({
+			query: ({ provider, endpoint }) => ({
+				url: `/providers/${encodeURIComponent(provider)}/connection-health/${encodeURIComponent(endpoint)}`,
+				method: "PUT",
+			}),
+		}),
+
 		// Re-run model discovery across every enabled key of a provider. The
 		// catalog otherwise refreshes on the configured interval, so this is how
 		// an operator picks up a newly served model straight away.
@@ -690,6 +710,8 @@ export const {
 	useCreateProviderKeyMutation,
 	useUpdateProviderKeyMutation,
 	useDeleteProviderKeyMutation,
+	useGetConnectionHealthQuery,
+	useResetConnectionCooldownMutation,
 	useRefreshProviderModelsMutation,
 	useRefreshProviderKeyModelsMutation,
 	useDeleteProviderMutation,

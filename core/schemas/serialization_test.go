@@ -2436,12 +2436,16 @@ func TestDeepCopyChatMessagePreservesAzureContext(t *testing.T) {
 
 func TestNetworkConfigConnectionCooldown(t *testing.T) {
 	for _, seconds := range []int32{-1, 0, 30, 120} {
-		data, err := Marshal(NetworkConfig{ConnectionCooldownSeconds: seconds})
+		data, err := Marshal(NetworkConfig{ConnectionCooldownSeconds: seconds, ConnectionFailureThreshold: 3, ConnectionCooldownMaxSeconds: 600})
 		require.NoError(t, err)
 		var config NetworkConfig
 		require.NoError(t, Unmarshal(data, &config))
 		require.Equal(t, seconds, config.ConnectionCooldownSeconds)
+		require.Equal(t, int32(3), config.ConnectionFailureThreshold)
+		require.Equal(t, int32(600), config.ConnectionCooldownMaxSeconds)
 	}
 	var config NetworkConfig
 	require.Error(t, Unmarshal([]byte(`{"connection_cooldown_seconds":-2}`), &config))
+	require.Error(t, Unmarshal([]byte(`{"connection_failure_threshold":-1}`), &config))
+	require.Error(t, Unmarshal([]byte(`{"connection_cooldown_max_seconds":-1}`), &config))
 }

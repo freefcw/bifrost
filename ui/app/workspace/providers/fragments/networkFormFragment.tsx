@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { DefaultNetworkConfig } from "@/lib/constants/config";
 import { getErrorMessage, setProviderFormDirtyState, useAppDispatch } from "@/lib/store";
-import { useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
+import { useGetConnectionHealthQuery, useResetConnectionCooldownMutation, useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
 import { ModelProvider, NetworkConfig, isKnownProvider } from "@/lib/types/config";
 import { networkOnlyFormSchema, type SecretVar, type NetworkOnlyFormSchema } from "@/lib/types/schemas";
 import {
@@ -96,6 +96,8 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				default_request_timeout_in_seconds:
 					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
 				connection_cooldown_seconds: provider.network_config?.connection_cooldown_seconds,
+				connection_failure_threshold: provider.network_config?.connection_failure_threshold,
+				connection_cooldown_max_seconds: provider.network_config?.connection_cooldown_max_seconds,
 				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
 				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
 				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
@@ -154,6 +156,8 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				default_request_timeout_in_seconds:
 					data.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
 				connection_cooldown_seconds: data.network_config?.connection_cooldown_seconds,
+				connection_failure_threshold: data.network_config?.connection_failure_threshold,
+				connection_cooldown_max_seconds: data.network_config?.connection_cooldown_max_seconds,
 				max_retries: data.network_config?.max_retries ?? 0,
 				retry_backoff_initial: data.network_config?.retry_backoff_initial ?? 500,
 				retry_backoff_max: data.network_config?.retry_backoff_max ?? 10000,
@@ -194,6 +198,8 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				default_request_timeout_in_seconds:
 					provider.network_config?.default_request_timeout_in_seconds ?? DefaultNetworkConfig.default_request_timeout_in_seconds,
 				connection_cooldown_seconds: provider.network_config?.connection_cooldown_seconds,
+				connection_failure_threshold: provider.network_config?.connection_failure_threshold,
+				connection_cooldown_max_seconds: provider.network_config?.connection_cooldown_max_seconds,
 				max_retries: provider.network_config?.max_retries ?? DefaultNetworkConfig.max_retries,
 				retry_backoff_initial: provider.network_config?.retry_backoff_initial ?? DefaultNetworkConfig.retry_backoff_initial,
 				retry_backoff_max: provider.network_config?.retry_backoff_max ?? DefaultNetworkConfig.retry_backoff_max,
@@ -221,6 +227,7 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 	return (
 		<Form {...form}>
 			<form onSubmit={form.handleSubmit(onSubmit)}>
+				<ConnectionHealth provider={provider} />
 				{/* Network Configuration */}
 				<div className="space-y-4 px-4 pb-6 md:px-6">
 					<div className="grid grid-cols-1 gap-4">
@@ -370,6 +377,39 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 									</FormItem>
 								)}
 							/>
+							{(
+								[
+									["connection_failure_threshold", "failureThreshold", "1"],
+									["connection_cooldown_max_seconds", "maxCooldown", "300"],
+								] as const
+							).map(([name, label, placeholder]) => (
+								<FormField
+									key={name}
+									control={form.control}
+									name={`network_config.${name}`}
+									render={({ field }) => (
+										<FormItem className="flex-1">
+											<FormLabel>{t(`providers.network.${label}` as const)}</FormLabel>
+											<FormControl>
+												<Input
+													type="number"
+													min={0}
+													max={2147483647}
+													step={1}
+													placeholder={placeholder}
+													{...field}
+													value={field.value ?? ""}
+													disabled={!hasUpdateProviderAccess}
+													onChange={(e) => field.onChange(e.target.value === "" ? undefined : e.target.valueAsNumber)}
+												/>
+											</FormControl>
+											<FormMessage />
+										</FormItem>
+									)}
+								/>
+							))}
+						</div>
+						<div className="flex w-full flex-row items-start gap-4">
 							<FormField
 								control={form.control}
 								name="network_config.retry_backoff_initial"
@@ -701,5 +741,54 @@ export function NetworkFormFragment({ provider }: NetworkFormFragmentProps) {
 				</div>
 			</form>
 		</Form>
+	);
+}
+
+function ConnectionHealth({ provider }: NetworkFormFragmentProps) {
+	const { t } = useTranslation("models");
+	const hasUpdateProviderAccess = useRbac(RbacResource.ModelProvider, RbacOperation.Update);
+	const {
+		currentData: health,
+		isError: healthError,
+		refetch,
+	} = useGetConnectionHealthQuery(provider.name, { pollingInterval: 3000, skipPollingIfUnfocused: true });
+	const [resetCooldown, { isLoading: resetting }] = useResetConnectionCooldownMutation();
+	const resetEndpoint = async (endpoint: string) => {
+		try {
+			await resetCooldown({ provider: provider.name, endpoint }).unwrap();
+			void refetch();
+		} catch (error) {
+			toast.error(getErrorMessage(error));
+		}
+	};
+	return (
+		<section className="mx-4 mb-4 space-y-2 rounded-md border p-4 md:mx-6">
+			<h3 className="text-sm font-medium">{t("providers.network.health")}</h3>
+			{healthError ? (
+				<p className="text-destructive text-sm">{t("providers.network.healthError")}</p>
+			) : !health ? (
+				<div className="bg-muted h-6 animate-pulse rounded" />
+			) : health.length === 0 ? (
+				<p className="text-muted-foreground text-sm">{t("providers.network.noHealth")}</p>
+			) : (
+				health.map((row) => (
+					<div key={row.endpoint} className="flex flex-wrap items-center gap-3 text-sm">
+						{row.failed_key_name && <span className="font-medium break-all">{row.failed_key_name}</span>}
+						<code className="text-muted-foreground text-xs">{row.endpoint}</code>
+						<span
+							className={row.state === "available" ? "text-emerald-600" : row.state === "cooldown" ? "text-destructive" : "text-amber-600"}
+						>
+							{t(`providers.network.${row.state}` as const, { seconds: row.remaining_seconds })}
+						</span>
+						{row.failures > 0 && <span className="text-muted-foreground">{t("providers.network.failures", { n: row.failures })}</span>}
+						{hasUpdateProviderAccess && row.state !== "available" && (
+							<Button type="button" variant="outline" size="sm" disabled={resetting} onClick={() => void resetEndpoint(row.endpoint)}>
+								{t("providers.network.resetCooldown")}
+							</Button>
+						)}
+					</div>
+				))
+			)}
+		</section>
 	);
 }

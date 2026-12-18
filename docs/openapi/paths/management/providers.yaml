@@ -1304,3 +1304,65 @@ models-catalog:
         $ref: '../../openapi.yaml#/components/responses/SavedNotApplied'
       '503':
         $ref: '../../openapi.yaml#/components/responses/ConfigStoreUnavailable'
+
+provider-connection-health:
+  get:
+    operationId: getConnectionHealth
+    tags: [Providers]
+    summary: List observed endpoint states on this gateway
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Current endpoint states for the provider.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '../../schemas/management/providers.yaml#/EndpointHealth'
+      '403':
+        description: Insufficient permission.
+      '404':
+        description: Provider or endpoint not found on this gateway.
+
+provider-reset-cooldown:
+  put:
+    operationId: resetConnectionCooldown
+    tags: [Providers]
+    summary: Reset one endpoint on this gateway without sending a probe
+    parameters:
+      - name: provider
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: endpoint
+        in: path
+        required: true
+        description: An identifier returned by getConnectionHealth.
+        schema:
+          type: string
+    security:
+      - ManagementBearerAuth: []
+      - BasicAuth: []
+    responses:
+      '200':
+        description: Current endpoint states for the provider.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: '../../schemas/management/providers.yaml#/EndpointHealth'
+      '403':
+        description: Insufficient permission.
+      '404':
+        description: Provider or endpoint not found on this gateway.

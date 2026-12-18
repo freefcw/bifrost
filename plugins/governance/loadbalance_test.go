@@ -721,3 +721,16 @@ func catalogWithDatasheetForTest(t testing.TB, ds *datasheet.Store) *modelcatalo
 
 // datasheetForTest returns a datasheet over a new live store closed when the test ends.
 var datasheetForTest = datasheettest.New
+
+func TestLoadBalanceProviderConnectionCooldown(t *testing.T) {
+	p := newLoadBalanceTestPlugin(t, weightedVK([]string{"openai", "anthropic", "groq"}, []*float64{schemas.Ptr(1000.0), schemas.Ptr(1.0), schemas.Ptr(0.0)}))
+	ctx := lbCtx()
+	ctx.SetConnectionFilter(func(_ *schemas.BifrostContext, provider schemas.ModelProvider, model string, ids schemas.WhiteList) bool {
+		return provider == "openai" && model == "m"
+	})
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{Model: "m"}}
+	require.NoError(t, p.LoadBalanceProvider(ctx, req))
+	provider, _, fallbacks := req.GetRequestFields()
+	require.Equal(t, schemas.Anthropic, provider)
+	require.Equal(t, []schemas.Fallback{{Provider: "groq", Model: "m"}}, fallbacks)
+}

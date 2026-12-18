@@ -502,7 +502,8 @@ function expandScenario(sc) {
             request("POST", url(["api", "providers", pseg, "keys"]), keyBody(k, keyNameSeg(sid, k.id), prov)),
             events(null, mutationTest(kname, [200, 201], cleanupTarget))));
         }
-        catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
+        // A deliberately disconnected server cannot answer model discovery. Its key lists the models explicitly.
+        if (!step.unreachable) catalogPending.push({ ref: step.ref || "self", keys: step.keys || [] });
         break;
       }
       case "createVK": {
@@ -1131,11 +1132,13 @@ const SCENARIOS = [
     title: "An unreachable provider cools down and yields to a fallback",
     description: "A refused local connection returns 502. The next request gets a cooldown 503, and a request with a healthy fallback succeeds.",
     steps: [
-      { type: "addProvider", ref: "self", networkConfig: { base_url: "http://127.0.0.1:1", connection_cooldown_seconds: 60, max_retries: 0 }, keys: [key({ id: "klocal", models: [MODEL_B], badKey: true })] },
+      { type: "addProvider", ref: "self", unreachable: true, networkConfig: { base_url: "http://127.0.0.1:1", connection_cooldown_seconds: 60, max_retries: 0 }, keys: [key({ id: "klocal", models: [MODEL_B], badKey: true })] },
       { type: "addProvider", ref: "b", keys: [key({ id: "kgood", models: [MODEL_B] })] },
       { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 502, label: "first connection fails" },
       { type: "route", model: MODEL_B, routeRef: "self", useVk: false, expectStatus: 503, expectErrorSubstr: "connection cooldown", label: "provider skipped during cooldown" },
       { type: "route", model: MODEL_B, routeRef: "self", useVk: false, fallbacks: [{ providerRef: "b", model: MODEL_B }], expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: true, expectPrimaryProviderRef: "self", label: "fallback serves during cooldown" },
+      { type: "createVK", providerConfigs: [vkProvider({ providerRef: "self", weight: 0.99, allowedModels: ["*"] }), vkProvider({ providerRef: "b", weight: 0.01, allowedModels: ["*"] })] },
+      { type: "route", model: MODEL_B, bareModel: true, expectStatus: 200, expectProviderOneOf: ["b"], expectIsFallback: false, label: "only the reachable provider participates in weighted selection" },
       { type: "cleanup" },
     ],
   },

@@ -4722,3 +4722,40 @@ func TestListModelsClassifierScore(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderConnectionCooldownAPI(t *testing.T) {
+	SetLogger(&mockLogger{})
+	lib.SetLogger(&mockLogger{})
+	cfg := libtest.Config(t, map[schemas.ModelProvider]configstore.ProviderConfig{
+		schemas.OpenAI: {NetworkConfig: &schemas.NetworkConfig{BaseURL: "http://127.0.0.1:1"}},
+	}, map[schemas.ModelProvider][]schemas.Key{schemas.OpenAI: {{ID: "k", Name: "k", Value: *schemas.NewSecretVar("test"), Weight: 1, Models: schemas.WhiteList{"*"}}}})
+	h := &ProviderHandler{client: newProviderTestClient(t, cfg)}
+	_, e := h.client.ChatCompletionRequest(schemas.NewBifrostContext(context.Background(), schemas.NoDeadline), &schemas.BifrostChatRequest{
+		Provider: schemas.OpenAI, Model: "m", Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+	})
+	require.NotNil(t, e)
+	ctx := newBareRequestCtx()
+	ctx.SetUserValue("provider", "openai")
+	h.getConnectionHealth(ctx)
+	require.Equal(t, 200, ctx.Response.StatusCode(), string(ctx.Response.Body()))
+	require.NotContains(t, string(ctx.Response.Body()), "127.0.0.1")
+	var rows []bifrost.EndpointHealth
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &rows))
+	require.Len(t, rows, 1)
+	require.Equal(t, "cooldown", rows[0].State)
+	require.Equal(t, "k", rows[0].FailedKey)
+	ctx.SetUserValue("endpoint", rows[0].Endpoint)
+	ctx.SetUserValue(schemas.BifrostContextKeyAuthBypassed, true)
+	h.resetConnectionCooldown(ctx)
+	require.Equal(t, 403, ctx.Response.StatusCode())
+	ctx = newBareRequestCtx()
+	ctx.SetUserValue("provider", "openai")
+	ctx.SetUserValue("endpoint", rows[0].Endpoint)
+	h.resetConnectionCooldown(ctx)
+	require.Equal(t, 200, ctx.Response.StatusCode())
+	require.NoError(t, json.Unmarshal(ctx.Response.Body(), &rows))
+	require.Equal(t, "available", rows[0].State)
+	ctx.SetUserValue("endpoint", "missing")
+	h.resetConnectionCooldown(ctx)
+	require.Equal(t, 404, ctx.Response.StatusCode())
+}

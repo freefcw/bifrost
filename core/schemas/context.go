@@ -18,7 +18,7 @@ var NoDeadline time.Time
 // assert the type before indexing: SetValue/ClearValue/GetAndSetValue accept any,
 // and indexing a map with a non-comparable key (slice, map, func) would panic.
 var reservedKeys = map[BifrostContextKey]struct{}{
-	BifrostContextKeyStreamUsageProvisional:      {},
+	BifrostContextKeyStreamUsageProvisional:  {},
 	BifrostContextKeyVirtualKey:              {},
 	BifrostContextKeyAPIKeyName:              {},
 	BifrostContextKeyAPIKeyID:                {},
@@ -1327,4 +1327,21 @@ func (bc *BifrostContext) DrainPluginLogs() []PluginLogEntry {
 		return nil
 	}
 	return logs
+}
+
+// ConnectionFilter lets routing plugins check a candidate without reserving a recovery probe.
+// A nil key list means all keys. The worker makes the final admission decision.
+type ConnectionFilter func(*BifrostContext, ModelProvider, string, WhiteList) bool
+type connectionFilterKey struct{}
+
+func (bc *BifrostContext) SetConnectionFilter(filter ConnectionFilter) {
+	bc.SetTrustedValue(connectionFilterKey{}, filter)
+}
+
+func (bc *BifrostContext) ConnectionBlocked(provider ModelProvider, model string, keys WhiteList) bool {
+	if bc == nil || provider == "" {
+		return false
+	}
+	filter, _ := bc.TrustedValue(connectionFilterKey{}).(ConnectionFilter)
+	return filter != nil && filter(bc, provider, model, keys)
 }
